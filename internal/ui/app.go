@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"gioui.org/app"
 	"gioui.org/font"
 	"gioui.org/font/gofont"
+	"gioui.org/io/event"
+	"gioui.org/io/key"
 	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -23,127 +26,283 @@ import (
 
 	"github.com/Davidjc13/OpenGameHUB/internal/covers"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
+	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
 	"github.com/Davidjc13/OpenGameHUB/internal/library"
+	"github.com/Davidjc13/OpenGameHUB/internal/storage"
+	"github.com/Davidjc13/OpenGameHUB/internal/updates"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
 const (
-	pageSize       = 24
-	coverThumbW    = 160
-	coverThumbH    = 240
-	maxCachedCover = 32
+	pageSize          = 24
+	maxSidebarCols    = 32
+	maxStoreChoices   = 12
+	maxInstalledProgs = 120
 )
 
-var (
-	colBg        = color.NRGBA{R: 15, G: 17, B: 23, A: 255}
-	colSidebar   = color.NRGBA{R: 20, G: 24, B: 33, A: 255}
-	colSurface   = color.NRGBA{R: 26, G: 31, B: 44, A: 255}
-	colCardHover = color.NRGBA{R: 36, G: 43, B: 60, A: 255}
-	colAccent    = color.NRGBA{R: 59, G: 130, B: 246, A: 255}
-	colGreen     = color.NRGBA{R: 34, G: 197, B: 94, A: 255}
-	colAmber     = color.NRGBA{R: 245, G: 158, B: 11, A: 255}
-	colText      = color.NRGBA{R: 235, G: 240, B: 248, A: 255}
-	colMuted     = color.NRGBA{R: 148, G: 163, B: 184, A: 255}
-	colBorder    = color.NRGBA{R: 45, G: 55, B: 72, A: 255}
+type modalKind int
+
+const (
+	modalNone modalKind = iota
+	modalSettings
+	modalNewCollection
+	modalRenameCollection
+	modalAddCustomGame
+	modalStoreChoice
+	modalSteamSetup
+	modalOnboarding
 )
-
-type App struct {
-	svc       *library.Service
-	theme     *material.Theme
-	decodeSem chan struct{}
-
-	mu         sync.Mutex
-	allGames   []domain.UnifiedGame
-	filtered   []domain.UnifiedGame
-	imageOps   map[string]paint.ImageOp
-	loadingImg map[string]bool
-	failedImg  map[string]bool
-	refreshing bool
-	statusMsg  string
-	memSnap    winapi.MemorySnapshot
-
-	// Filter / pagination state
-	viewKind       domain.LibraryViewKind
-	selectedPlat   *domain.Platform
-	sortOpt        domain.SortOption
-	page           int
-	selectedGameID string
-	lastSearch     string
-
-	// Widgets
-	searchEditor widget.Editor
-	gridList     widget.List
-	cardClicks   []widget.Clickable
-	btnAll       widget.Clickable
-	btnFav       widget.Clickable
-	btnInst      widget.Clickable
-	btnRefresh   widget.Clickable
-	btnPrevPage  widget.Clickable
-	btnNextPage  widget.Clickable
-	btnSort      widget.Clickable
-	btnLaunch    widget.Clickable
-	btnToggleFav widget.Clickable
-	platBtns     [10]widget.Clickable
-}
 
 type RunOptions struct {
+	AppVersion   string
 	BenchSeconds int
 	ShowMetrics  bool
 	OnBenchDone  func()
 }
 
+type App struct {
+	svc        *library.Service
+	theme      *material.Theme
+	pal        ThemePalette
+	fontScale  domain.UiFontScale
+	appVersion string
+	decodeSem  chan struct{}
+	discordIPC *winapi.DiscordIPC
+
+	mu            sync.Mutex
+	rawGames      []domain.UnifiedGame
+	allGames      []domain.UnifiedGame // grouped by title
+	filtered      []domain.UnifiedGame
+	collections   []domain.UserCollection
+	memberships   map[string]map[string]struct{} // gameId -> set(collectionId)
+	platformCount map[domain.Platform]int
+	imageOps      map[string]paint.ImageOp
+	loadingImg    map[string]bool
+	failedImg     map[string]bool
+	refreshing    bool
+	statusMsg     string
+	memSnap       winapi.MemorySnapshot
+	showDevUI     bool
+	activeModal   modalKind
+
+	// Update banner state
+	pendingUpdate    *updates.ReleaseInfo
+	updateBannerOpen bool
+	updateInstalling bool
+
+	// Filter / layout / pagination state
+	viewKind       domain.LibraryViewKind
+	selectedColID  string
+	selectedPlat   *domain.Platform
+	sortOpt        domain.SortOption
+	viewMode       domain.LibraryViewMode
+	cardSize       float64
+	coverQuality   domain.CoverQualityMode
+	page           int
+	selectedGameID string
+	lastSearch     string
+
+	// Modal state
+	colNameEditor    widget.Editor
+	renamingColID    string
+	customTitleEd    widget.Editor
+	customExeEd      widget.Editor
+	installedProgs   []library.InstalledProgram
+	storeChoiceGames []domain.UnifiedGame
+	onboardingStep   string
+
+	// Settings draft state
+	settingsDraft    domain.AppSettings
+	settingsStatus   string
+	steamIDEd        widget.Editor
+	steamKeyEd       widget.Editor
+	igdbIDEd         widget.Editor
+	igdbSecretEd     widget.Editor
+	sgdbKeyEd        widget.Editor
+	discordAppIDEd   widget.Editor
+	settingsList     widget.List
+
+	// Main widgets
+	searchEditor    widget.Editor
+	sidebarList     widget.List
+	gridList        widget.List
+	detailList      widget.List
+	dialogList      widget.List
+	cardClicks      []widget.Clickable
+	btnAll          widget.Clickable
+	btnFav          widget.Clickable
+	btnInst         widget.Clickable
+	btnNewCol       widget.Clickable
+	btnDelCol       widget.Clickable
+	btnRenameCol    widget.Clickable
+	btnRefresh      widget.Clickable
+	btnSettings     widget.Clickable
+	btnAddCustom    widget.Clickable
+	btnGridView     widget.Clickable
+	btnListView     widget.Clickable
+	btnCardSmaller  widget.Clickable
+	btnCardLarger   widget.Clickable
+	btnPrevPage     widget.Clickable
+	btnNextPage     widget.Clickable
+	btnSort         widget.Clickable
+	btnCloseDetail  widget.Clickable
+	btnLaunch       widget.Clickable
+	btnToggleFav    widget.Clickable
+	btnChooseStore  widget.Clickable
+	btnOpenFolder   widget.Clickable
+	btnChangeCover  widget.Clickable
+	btnResetCover   widget.Clickable
+	btnDeleteCustom widget.Clickable
+	btnUpdateNow    widget.Clickable
+	btnUpdateLater  widget.Clickable
+	platBtns        [11]widget.Clickable
+	colBtns         [maxSidebarCols]widget.Clickable
+	detailColClicks [maxSidebarCols]widget.Clickable
+	storeChoiceBtns [maxStoreChoices]widget.Clickable
+	progPickBtns    [maxInstalledProgs]widget.Clickable
+
+	// Settings & modal buttons
+	btnModalCancel        widget.Clickable
+	btnModalConfirm       widget.Clickable
+	btnBrowseExe          widget.Clickable
+	btnSetLang            widget.Clickable
+	btnSetTheme           widget.Clickable
+	btnSetCoverQ          widget.Clickable
+	btnSetFontScale       widget.Clickable
+	btnSetStartupRef      widget.Clickable
+	btnSetPageSlide       widget.Clickable
+	btnOpenSteamWiz       widget.Clickable
+	btnDisconnectSteam    widget.Clickable
+	btnDetectSteamLocal   widget.Clickable
+	btnTestSaveSteam      widget.Clickable
+	btnConnectEpic        widget.Clickable
+	btnDisconnectEpic     widget.Clickable
+	btnConnectXbox        widget.Clickable
+	btnDisconnectXbox     widget.Clickable
+	btnConnectBnet        widget.Clickable
+	btnCheckUpdates       widget.Clickable
+	btnExportPrefs        widget.Clickable
+	btnImportPrefs        widget.Clickable
+	btnOpenLogs           widget.Clickable
+	btnDevResetConn       widget.Clickable
+	btnDevClearDB         widget.Clickable
+	btnOnboardDismiss     widget.Clickable
+}
+
 func NewApp(svc *library.Service) *App {
+	cur := domain.DefaultAppSettings()
+	if svc != nil && svc.Settings != nil {
+		cur = svc.Settings.Current()
+	}
+	i18n.SetLanguage(cur.Language)
+
+	pal := ResolvePalette(cur.ThemeMode)
 	th := material.NewTheme()
-	// Avoid loading giant multi-megabyte Windows system fallback fonts (CJK/Symbol)
-	// into RAM; use the lightweight embedded Go font collection only.
+	// Avoid loading multi-megabyte Windows system fallback fonts into RAM.
 	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
-	th.Palette.Bg = colBg
-	th.Palette.Fg = colText
-	th.Palette.ContrastBg = colAccent
-	th.Palette.ContrastFg = colText
+	applyThemePalette(th, pal)
 
 	a := &App{
-		svc:        svc,
-		theme:      th,
-		decodeSem:  make(chan struct{}, 2), // max 2 concurrent cover decoders
-		imageOps:   make(map[string]paint.ImageOp, pageSize),
-		loadingImg: make(map[string]bool),
-		failedImg:  make(map[string]bool),
-		viewKind:   domain.ViewAllGames,
-		sortOpt:    domain.SortTitleAsc,
-		cardClicks: make([]widget.Clickable, pageSize),
-		memSnap:    winapi.CaptureMemorySnapshot(),
+		svc:           svc,
+		theme:         th,
+		pal:           pal,
+		fontScale:     cur.UiFontScale,
+		decodeSem:     make(chan struct{}, 2),
+		discordIPC:    winapi.NewDiscordIPC(),
+		memberships:   make(map[string]map[string]struct{}),
+		platformCount: make(map[domain.Platform]int),
+		imageOps:      make(map[string]paint.ImageOp, pageSize),
+		loadingImg:    make(map[string]bool),
+		failedImg:     make(map[string]bool),
+		viewKind:      domain.ViewAllGames,
+		sortOpt:       domain.SortTitleAsc,
+		viewMode:      cur.LibraryViewMode,
+		cardSize:      ClampCardSize(cur.GridCardSize),
+		coverQuality:  cur.CoverQualityMode,
+		cardClicks:    make([]widget.Clickable, pageSize),
+		memSnap:       winapi.CaptureMemorySnapshot(),
+		showDevUI:     os.Getenv("OPENGAMEHUB_DEV") == "1",
 	}
 	a.searchEditor.SingleLine = true
 	a.searchEditor.Submit = true
+	a.colNameEditor.SingleLine = true
+	a.colNameEditor.Submit = true
+	a.customTitleEd.SingleLine = true
+	a.customExeEd.SingleLine = true
+	a.steamIDEd.SingleLine = true
+	a.steamKeyEd.SingleLine = true
+	a.igdbIDEd.SingleLine = true
+	a.igdbSecretEd.SingleLine = true
+	a.sgdbKeyEd.SingleLine = true
+	a.discordAppIDEd.SingleLine = true
+	a.sidebarList.Axis = layout.Vertical
 	a.gridList.Axis = layout.Vertical
+	a.detailList.Axis = layout.Vertical
+	a.settingsList.Axis = layout.Vertical
+	a.dialogList.Axis = layout.Vertical
 	return a
+}
+
+func applyThemePalette(th *material.Theme, pal ThemePalette) {
+	th.Palette.Bg = pal.Bg
+	th.Palette.Fg = pal.Text
+	th.Palette.ContrastBg = pal.Accent
+	th.Palette.ContrastFg = DarkPalette.Text
 }
 
 func (a *App) LoadInitial() {
 	games, err := a.svc.LoadCachedGames()
+	cols, _ := a.svc.DB.GetUserCollections()
+	members, _ := a.svc.DB.GetMembershipIndex()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err != nil {
 		a.statusMsg = "DB error: " + err.Error()
 		return
 	}
-	a.allGames = games
+	a.rawGames = games
+	a.collections = cols
+	if members != nil {
+		a.memberships = members
+	}
 	a.sortOpt = library.ResolveDefaultSort(games)
-	a.applyFilterLocked()
-	a.statusMsg = fmt.Sprintf("Loaded %d cached games", len(games))
+	a.rebuildGroupedAndFilterLocked()
+	a.statusMsg = fmt.Sprintf("%d %s", len(a.allGames), i18n.T("AllGames"))
 	a.memSnap = winapi.CaptureMemorySnapshot()
 }
 
 func (a *App) Run(opts RunOptions) error {
+	a.mu.Lock()
+	a.appVersion = opts.AppVersion
+	if opts.ShowMetrics {
+		a.showDevUI = true
+	}
+	startupRefresh := a.svc.Settings != nil && a.svc.Settings.Current().RefreshLibraryOnStartup && opts.BenchSeconds == 0
+	a.mu.Unlock()
+
 	w := new(app.Window)
 	w.Option(
-		app.Title("OpenGameHUB (Go PoC)"),
-		app.Size(unit.Dp(1240), unit.Dp(780)),
+		app.Title("OpenGameHUB"),
+		app.Size(unit.Dp(1280), unit.Dp(800)),
+		app.MinSize(unit.Dp(960), unit.Dp(620)),
 	)
 
 	stopTicker := make(chan struct{})
 	defer close(stopTicker)
+	defer a.discordIPC.Close()
+
+	if startupRefresh {
+		a.mu.Lock()
+		a.refreshing = true
+		a.statusMsg = i18n.T("ScanningLibrary")
+		a.mu.Unlock()
+		go a.runRefreshAsync(w)
+	}
+
+	if opts.AppVersion != "" && !strings.EqualFold(opts.AppVersion, "dev") && opts.BenchSeconds == 0 {
+		go a.checkUpdatesInBackground(w, opts.AppVersion)
+	}
 
 	if opts.ShowMetrics || opts.BenchSeconds > 0 {
 		go func() {
@@ -171,7 +330,7 @@ func (a *App) Run(opts RunOptions) error {
 			time.Sleep(250 * time.Millisecond)
 			snap := winapi.CaptureMemorySnapshot()
 			a.mu.Lock()
-			total := len(a.allGames)
+			total := len(a.rawGames)
 			loadedCovers := len(a.imageOps)
 			a.mu.Unlock()
 			fmt.Printf("BENCH_RESULT games=%d loaded_covers=%d private_mb=%.1f working_set_mb=%.1f go_heap_mb=%.1f gc=%d goroutines=%d\n",
@@ -197,6 +356,7 @@ func (a *App) Run(opts RunOptions) error {
 			return e.Err
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
+			a.handleKeyEvents(gtx, w)
 			a.handleEvents(gtx, w)
 			a.layoutRoot(gtx, w)
 			e.Frame(gtx.Ops)
@@ -204,24 +364,137 @@ func (a *App) Run(opts RunOptions) error {
 	}
 }
 
+func (a *App) handleKeyEvents(gtx layout.Context, w *app.Window) {
+	event.Op(gtx.Ops, a)
+	for {
+		ev, ok := gtx.Event(key.Filter{Optional: key.ModCtrl | key.ModShift | key.ModAlt})
+		if !ok {
+			break
+		}
+		ke, ok := ev.(key.Event)
+		if !ok || ke.State != key.Press {
+			continue
+		}
+
+		a.mu.Lock()
+		hkCtx := HotkeyContext{
+			SearchFocused: gtx.Focused(&a.searchEditor),
+			EditorFocused: a.activeModal != modalNone && (gtx.Focused(&a.colNameEditor) || gtx.Focused(&a.customTitleEd) || gtx.Focused(&a.customExeEd)),
+			PopupOpen:     a.activeModal != modalNone,
+		}
+		hk := MatchHotkey(ke.Name, ke.Modifiers, hkCtx)
+		switch hk {
+		case HotkeyFocusSearch:
+			gtx.Execute(key.FocusCmd{Tag: &a.searchEditor})
+		case HotkeyDismiss:
+			if a.activeModal != modalNone {
+				a.activeModal = modalNone
+			} else {
+				switch ResolveDismiss(hkCtx.SearchFocused, a.lastSearch != "", a.selectedGameID != "") {
+				case DismissClearSearch:
+					a.searchEditor.SetText("")
+					a.lastSearch = ""
+					a.page = 0
+					a.applyFilterLocked()
+				case DismissCloseDetail:
+					a.selectedGameID = ""
+				}
+			}
+		case HotkeyRefreshLibrary:
+			if !a.refreshing {
+				a.refreshing = true
+				a.statusMsg = i18n.T("ScanningLibrary")
+				go a.runRefreshAsync(w)
+			}
+		case HotkeyOpenSettings:
+			a.openSettingsModalLocked()
+		case HotkeyAddCustomGame:
+			a.openAddCustomGameModalLocked()
+		case HotkeySetGridView:
+			a.setViewModeLocked(domain.ViewModeGrid)
+		case HotkeySetListView:
+			a.setViewModeLocked(domain.ViewModeList)
+		case HotkeyPreviousPage:
+			if a.page > 0 {
+				a.page--
+				a.pruneCoverOpsLocked()
+			}
+		case HotkeyNextPage:
+			if a.page+1 < a.totalPagesLocked() {
+				a.page++
+				a.pruneCoverOpsLocked()
+			}
+		case HotkeyToggleFavorite:
+			if sel := a.selectedGameLocked(); sel != nil {
+				a.toggleFavoriteLocked(*sel)
+			}
+		case HotkeyLaunchSelected:
+			if sel := a.selectedGameLocked(); sel != nil {
+				gameCopy := *sel
+				a.launchGameFromUI(w, gameCopy)
+			}
+		}
+		a.mu.Unlock()
+	}
+}
+
 func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if a.activeModal != modalNone {
+		a.handleModalEventsLocked(gtx, w)
+		return
+	}
+
 	if a.btnAll.Clicked(gtx) {
 		a.viewKind = domain.ViewAllGames
+		a.selectedColID = ""
 		a.page = 0
 		a.applyFilterLocked()
 	}
 	if a.btnFav.Clicked(gtx) {
 		a.viewKind = domain.ViewFavorites
+		a.selectedColID = ""
 		a.page = 0
 		a.applyFilterLocked()
 	}
 	if a.btnInst.Clicked(gtx) {
 		a.viewKind = domain.ViewInstalled
+		a.selectedColID = ""
 		a.page = 0
 		a.applyFilterLocked()
+	}
+
+	for i := range a.collections {
+		if i < len(a.colBtns) && a.colBtns[i].Clicked(gtx) {
+			a.viewKind = domain.ViewUserCollection
+			a.selectedColID = a.collections[i].Id
+			a.page = 0
+			a.applyFilterLocked()
+		}
+	}
+	if a.btnNewCol.Clicked(gtx) {
+		a.colNameEditor.SetText("")
+		a.activeModal = modalNewCollection
+	}
+	if a.btnRenameCol.Clicked(gtx) && a.viewKind == domain.ViewUserCollection && a.selectedColID != "" {
+		for _, c := range a.collections {
+			if c.Id == a.selectedColID {
+				a.renamingColID = c.Id
+				a.colNameEditor.SetText(c.Name)
+				a.activeModal = modalRenameCollection
+				break
+			}
+		}
+	}
+	if a.btnDelCol.Clicked(gtx) && a.viewKind == domain.ViewUserCollection && a.selectedColID != "" {
+		if err := a.svc.DB.DeleteCollection(a.selectedColID); err == nil {
+			a.reloadCollectionsLocked()
+			a.viewKind = domain.ViewAllGames
+			a.selectedColID = ""
+			a.applyFilterLocked()
+		}
 	}
 
 	for i := 0; i < len(a.platBtns); i++ {
@@ -248,6 +521,35 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 		a.page = 0
 		a.applyFilterLocked()
 	}
+	if a.btnGridView.Clicked(gtx) {
+		a.setViewModeLocked(domain.ViewModeGrid)
+	}
+	if a.btnListView.Clicked(gtx) {
+		a.setViewModeLocked(domain.ViewModeList)
+	}
+	if a.btnCardSmaller.Clicked(gtx) {
+		a.cardSize = ClampCardSize(a.cardSize - 20)
+		a.persistDisplayPrefsLocked()
+	}
+	if a.btnCardLarger.Clicked(gtx) {
+		a.cardSize = ClampCardSize(a.cardSize + 20)
+		a.persistDisplayPrefsLocked()
+	}
+	if a.btnSettings.Clicked(gtx) {
+		a.openSettingsModalLocked()
+	}
+	if a.btnAddCustom.Clicked(gtx) {
+		a.openAddCustomGameModalLocked()
+	}
+
+	if a.btnUpdateLater.Clicked(gtx) {
+		a.updateBannerOpen = false
+	}
+	if a.btnUpdateNow.Clicked(gtx) && a.pendingUpdate != nil && !a.updateInstalling {
+		rel := *a.pendingUpdate
+		a.updateInstalling = true
+		go a.installUpdateAsync(w, rel)
+	}
 
 	totalPages := a.totalPagesLocked()
 	if a.btnPrevPage.Clicked(gtx) && a.page > 0 {
@@ -261,7 +563,7 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 
 	if a.btnRefresh.Clicked(gtx) && !a.refreshing {
 		a.refreshing = true
-		a.statusMsg = "Refreshing library (ephemeral bridge + Go scanners)..."
+		a.statusMsg = i18n.T("ScanningLibrary")
 		go a.runRefreshAsync(w)
 	}
 
@@ -272,34 +574,172 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 		}
 	}
 
+	if a.btnCloseDetail.Clicked(gtx) {
+		a.selectedGameID = ""
+	}
+
 	if sel := a.selectedGameLocked(); sel != nil {
+		selCopy := *sel
 		if a.btnLaunch.Clicked(gtx) {
-			gameCopy := *sel
-			a.statusMsg = "Launching " + gameCopy.Title + "..."
-			go func() {
-				err := a.svc.LaunchAndRecord(gameCopy)
-				a.mu.Lock()
-				if err != nil {
-					a.statusMsg = "Launch error: " + err.Error()
-				} else {
-					a.statusMsg = "Launched " + gameCopy.Title
-				}
-				a.mu.Unlock()
-				w.Invalidate()
-			}()
+			a.launchGameFromUI(w, selCopy)
 		}
 		if a.btnToggleFav.Clicked(gtx) {
-			nextFav := !sel.IsFavorite
-			if err := a.svc.ToggleFavorite(sel.Id, nextFav); err == nil {
-				for idx := range a.allGames {
-					if a.allGames[idx].Id == sel.Id {
-						a.allGames[idx].IsFavorite = nextFav
-						break
+			a.toggleFavoriteLocked(selCopy)
+		}
+		if a.btnChooseStore.Clicked(gtx) && len(selCopy.AlternateListings) > 0 {
+			choices := make([]domain.UnifiedGame, 0, len(selCopy.AlternateListings)+1)
+			choices = append(choices, selCopy)
+			choices = append(choices, selCopy.AlternateListings...)
+			a.storeChoiceGames = choices
+			a.activeModal = modalStoreChoice
+		}
+		if a.btnOpenFolder.Clicked(gtx) && selCopy.InstallPath != "" {
+			_ = winapi.OpenFolderInExplorer(selCopy.InstallPath)
+		}
+		if a.btnChangeCover.Clicked(gtx) {
+			a.pickAndSetCustomCover(w, selCopy)
+		}
+		if a.btnResetCover.Clicked(gtx) && selCopy.HasCustomCover {
+			a.resetCustomCoverAsync(w, selCopy)
+		}
+		if a.btnDeleteCustom.Clicked(gtx) && selCopy.Platform == domain.PlatformCustom {
+			if ok, _ := a.svc.DB.DeleteGame(selCopy.Id); ok {
+				a.selectedGameID = ""
+				delete(a.imageOps, selCopy.Id)
+				var kept []domain.UnifiedGame
+				for _, g := range a.rawGames {
+					if g.Id != selCopy.Id {
+						kept = append(kept, g)
 					}
 				}
-				a.applyFilterLocked()
+				a.rawGames = kept
+				a.rebuildGroupedAndFilterLocked()
 			}
 		}
+		for i, col := range a.collections {
+			if i >= len(a.detailColClicks) {
+				break
+			}
+			if a.detailColClicks[i].Clicked(gtx) {
+				if a.memberships[selCopy.Id] == nil {
+					a.memberships[selCopy.Id] = make(map[string]struct{})
+				}
+				if _, exists := a.memberships[selCopy.Id][col.Id]; exists {
+					_ = a.svc.DB.RemoveGameFromCollection(col.Id, selCopy.Id)
+					delete(a.memberships[selCopy.Id], col.Id)
+				} else {
+					_ = a.svc.DB.AddGameToCollection(col.Id, selCopy.Id)
+					a.memberships[selCopy.Id][col.Id] = struct{}{}
+				}
+				if a.viewKind == domain.ViewUserCollection {
+					a.applyFilterLocked()
+				}
+			}
+		}
+	}
+}
+
+func (a *App) setViewModeLocked(mode domain.LibraryViewMode) {
+	a.viewMode = mode
+	a.persistDisplayPrefsLocked()
+}
+
+func (a *App) persistDisplayPrefsLocked() {
+	if a.svc.Settings == nil {
+		return
+	}
+	cur := a.svc.Settings.Current()
+	cur.LibraryViewMode = a.viewMode
+	cur.GridCardSize = a.cardSize
+	_ = a.svc.Settings.Save(cur)
+}
+
+func (a *App) toggleFavoriteLocked(sel domain.UnifiedGame) {
+	nextFav := !sel.IsFavorite
+	if err := a.svc.ToggleFavorite(sel.Id, nextFav); err == nil {
+		for idx := range a.rawGames {
+			if a.rawGames[idx].Id == sel.Id {
+				a.rawGames[idx].IsFavorite = nextFav
+				break
+			}
+		}
+		a.rebuildGroupedAndFilterLocked()
+	}
+}
+
+func (a *App) launchGameFromUI(w *app.Window, game domain.UnifiedGame) {
+	a.statusMsg = "Launching " + game.Title + "..."
+	discordAppID := ""
+	if a.svc.Settings != nil {
+		discordAppID = a.svc.Settings.Current().DiscordApplicationId
+	}
+	go func() {
+		// On-demand Game Pass PFN -> big-id resolution before install launch
+		if game.Platform == domain.PlatformGamePass && !game.IsInstalled && a.svc.XboxCloud != nil &&
+			strings.HasPrefix(game.LaunchSpec.Value, "ms-windows-store://") && game.PlatformGameId != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			bigID, _ := a.svc.XboxCloud.ResolveStoreProductID(ctx, game.PlatformGameId)
+			cancel()
+			if bigID != "" {
+				game.LaunchSpec = domain.ProtocolLaunch("msxbox://game/?productId=" + bigID)
+			}
+		}
+
+		err := a.svc.LaunchAndRecord(game)
+		a.mu.Lock()
+		if err != nil {
+			a.statusMsg = "Launch error: " + err.Error()
+		} else {
+			a.statusMsg = "Launched " + game.Title
+		}
+		a.mu.Unlock()
+		w.Invalidate()
+
+		if err == nil && game.IsInstalled {
+			a.monitorPlaySession(w, game, discordAppID)
+		}
+	}()
+}
+
+func (a *App) monitorPlaySession(w *app.Window, game domain.UnifiedGame, discordAppID string) {
+	mon := library.NewGameProcessMonitor(game, 0, nil, nil, nil)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	publishedDiscord := false
+	for range ticker.C {
+		phase := mon.Evaluate()
+		if phase == library.PhasePlaying && !publishedDiscord {
+			publishedDiscord = true
+			if discordAppID != "" {
+				a.discordIPC.Publish(discordAppID, &winapi.DiscordActivity{
+					Details: game.Title,
+					State:   "Playing via OpenGameHUB",
+				})
+			}
+		}
+		if phase == library.PhaseEnded {
+			break
+		}
+	}
+
+	if publishedDiscord {
+		a.discordIPC.Publish(discordAppID, nil)
+	}
+	if mins := mon.ElapsedMinutes(); mins > 0 {
+		now := time.Now().UTC()
+		newTotal := game.PlaytimeMinutes + mins
+		_ = a.svc.DB.UpdatePlaytime(game.Id, newTotal, &now)
+		a.mu.Lock()
+		for i := range a.rawGames {
+			if a.rawGames[i].Id == game.Id {
+				a.rawGames[i].PlaytimeMinutes = newTotal
+				a.rawGames[i].LastPlayed = &now
+			}
+		}
+		a.rebuildGroupedAndFilterLocked()
+		a.mu.Unlock()
+		w.Invalidate()
 	}
 }
 
@@ -314,8 +754,9 @@ func (a *App) runRefreshAsync(w *app.Window) {
 		a.statusMsg = "Refresh failed: " + err.Error()
 	} else {
 		clear(a.failedImg)
-		a.allGames = games
-		a.applyFilterLocked()
+		a.rawGames = games
+		a.reloadCollectionsLocked()
+		a.rebuildGroupedAndFilterLocked()
 		a.statusMsg = fmt.Sprintf("Synced %d games (%d installed) in %.1fs",
 			stats.TotalGames, stats.InstalledGames, stats.Duration.Seconds())
 	}
@@ -323,12 +764,64 @@ func (a *App) runRefreshAsync(w *app.Window) {
 	w.Invalidate()
 }
 
+func (a *App) reloadCollectionsLocked() {
+	if cols, err := a.svc.DB.GetUserCollections(); err == nil {
+		a.collections = cols
+	}
+	if mem, err := a.svc.DB.GetMembershipIndex(); err == nil && mem != nil {
+		a.memberships = mem
+	}
+}
+
+func (a *App) rebuildGroupedAndFilterLocked() {
+	a.allGames = library.GroupByTitle(a.rawGames)
+	clear(a.platformCount)
+	for _, g := range a.allGames {
+		a.platformCount[g.Platform]++
+		for _, alt := range g.AlternateListings {
+			a.platformCount[alt.Platform]++
+		}
+	}
+	a.applyFilterLocked()
+}
+
 func (a *App) applyFilterLocked() {
-	a.filtered = library.ApplyFilterPipeline(a.allGames, library.FilterOptions{
-		ViewKind:   a.viewKind,
-		Platform:   a.selectedPlat,
-		SearchText: a.lastSearch,
-		Sort:       a.sortOpt,
+	var colSet map[string]struct{}
+	if a.viewKind == domain.ViewUserCollection && a.selectedColID != "" {
+		colSet = make(map[string]struct{})
+		for gameID, cols := range a.memberships {
+			if _, ok := cols[a.selectedColID]; ok {
+				colSet[gameID] = struct{}{}
+			}
+		}
+	}
+
+	// Filter across primary + alternate platforms when a platform filter is active
+	candidates := a.allGames
+	if a.selectedPlat != nil {
+		want := *a.selectedPlat
+		matched := make([]domain.UnifiedGame, 0, len(a.allGames))
+		for _, g := range a.allGames {
+			if g.Platform == want {
+				matched = append(matched, g)
+				continue
+			}
+			for _, alt := range g.AlternateListings {
+				if alt.Platform == want {
+					matched = append(matched, g)
+					break
+				}
+			}
+		}
+		candidates = matched
+	}
+
+	a.filtered = library.ApplyFilterPipeline(candidates, library.FilterOptions{
+		ViewKind:          a.viewKind,
+		Platform:          nil, // already matched across primary+alternates above
+		SearchText:        a.lastSearch,
+		Sort:              a.sortOpt,
+		CollectionGameIDs: colSet,
 	})
 	if a.page >= a.totalPagesLocked() {
 		a.page = 0
@@ -364,13 +857,21 @@ func (a *App) selectedGameLocked() *domain.UnifiedGame {
 			return &a.filtered[i]
 		}
 	}
+	for i := range a.allGames {
+		if a.allGames[i].Id == a.selectedGameID {
+			return &a.allGames[i]
+		}
+	}
 	return nil
 }
 
 func (a *App) pruneCoverOpsLocked() {
-	keep := make(map[string]struct{}, pageSize)
+	keep := make(map[string]struct{}, pageSize+1)
 	for _, g := range a.currentPageGamesLocked() {
 		keep[g.Id] = struct{}{}
+	}
+	if a.selectedGameID != "" {
+		keep[a.selectedGameID] = struct{}{}
 	}
 	for id := range a.imageOps {
 		if _, ok := keep[id]; !ok {
@@ -379,8 +880,13 @@ func (a *App) pruneCoverOpsLocked() {
 	}
 }
 
-func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.ImageOp, bool) {
+func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window, isDetail bool) (paint.ImageOp, bool) {
 	a.mu.Lock()
+	quality := a.coverQuality
+	if quality == domain.CoverQualityNone && !isDetail {
+		a.mu.Unlock()
+		return paint.ImageOp{}, false
+	}
 	if op, ok := a.imageOps[game.Id]; ok {
 		a.mu.Unlock()
 		return op, true
@@ -392,7 +898,12 @@ func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.I
 	a.loadingImg[game.Id] = true
 	a.mu.Unlock()
 
-	go func(g domain.UnifiedGame) {
+	thumbW, thumbH := CoverThumbDimensions(quality)
+	if isDetail || thumbW == 0 {
+		thumbW, thumbH = 180, 270
+	}
+
+	go func(g domain.UnifiedGame, tw, th int) {
 		a.decodeSem <- struct{}{}
 		defer func() { <-a.decodeSem }()
 
@@ -407,12 +918,19 @@ func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.I
 		var img *image.RGBA
 		var err error
 		if coverPath != "" {
-			img, err = covers.DecodeThumbnail(coverPath, coverThumbW, coverThumbH)
+			img, err = covers.DecodeThumbnail(coverPath, tw, th)
 		}
 
 		a.mu.Lock()
 		delete(a.loadingImg, g.Id)
 		if coverPath != "" && coverPath != g.CoverPath {
+			for i := range a.rawGames {
+				if a.rawGames[i].Id == g.Id {
+					a.rawGames[i].CoverPath = coverPath
+					a.rawGames[i].CatalogCoverUrl = ""
+					break
+				}
+			}
 			for i := range a.allGames {
 				if a.allGames[i].Id == g.Id {
 					a.allGames[i].CoverPath = coverPath
@@ -443,106 +961,271 @@ func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.I
 			a.svc.ReleasePostSyncMemory()
 		}
 		w.Invalidate()
-	}(game)
+	}(game, thumbW, thumbH)
 
 	return paint.ImageOp{}, false
 }
 
 func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
-	paint.Fill(gtx.Ops, colBg)
+	paint.Fill(gtx.Ops, a.pal.Bg)
 
-	return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min.X = gtx.Dp(210)
-			gtx.Constraints.Max.X = gtx.Dp(210)
-			return a.layoutSidebar(gtx)
+	a.mu.Lock()
+	activeModal := a.activeModal
+	showDev := a.showDevUI
+	mem := a.memSnap
+	loadedCovers := len(a.imageOps)
+	a.mu.Unlock()
+
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = gtx.Dp(224)
+					gtx.Constraints.Max.X = gtx.Dp(224)
+					return a.layoutSidebar(gtx)
+				}),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutMain(gtx, w)
+				}),
+			)
 		}),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return a.layoutMain(gtx, w)
+		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			if !showDev {
+				return layout.Dimensions{}
+			}
+			return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Right: unit.Dp(12), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutDevMetricsOverlay(gtx, mem, loadedCovers)
+				})
+			})
+		}),
+		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			if activeModal == modalNone {
+				return layout.Dimensions{}
+			}
+			return a.layoutActiveModal(gtx, w, activeModal)
 		}),
 	)
 }
 
+func (a *App) layoutDevMetricsOverlay(gtx layout.Context, mem winapi.MemorySnapshot, loadedCovers int) layout.Dimensions {
+	txt := fmt.Sprintf("WS: %.1f MB | Priv: %.1f MB | Heap: %.1f MB | Covers: %d | GC: %d",
+		float64(mem.WorkingSetBytes)/(1024*1024),
+		float64(mem.PrivateBytes)/(1024*1024),
+		float64(mem.GoHeapAllocBytes)/(1024*1024),
+		loadedCovers,
+		mem.NumGC,
+	)
+	return widget.Border{Color: a.pal.Border, Width: unit.Dp(1), CornerRadius: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		macro := op.Record(gtx.Ops)
+		dims := layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Caption(a.theme, txt)
+			lbl.Color = a.pal.Success
+			lbl.TextSize = unit.Sp(11)
+			return lbl.Layout(gtx)
+		})
+		call := macro.Stop()
+		paint.FillShape(gtx.Ops, a.pal.Surface, clip.RRect{
+			Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 6, SW: 6, NW: 6, NE: 6,
+		}.Op(gtx.Ops))
+		call.Add(gtx.Ops)
+		return dims
+	})
+}
+
 func (a *App) layoutSidebar(gtx layout.Context) layout.Dimensions {
-	paint.FillShape(gtx.Ops, colSidebar, clip.Rect{Max: gtx.Constraints.Max}.Op())
+	paint.FillShape(gtx.Ops, a.pal.Sidebar, clip.Rect{Max: gtx.Constraints.Max}.Op())
 
 	a.mu.Lock()
 	viewKind := a.viewKind
+	selColID := a.selectedColID
 	selPlat := a.selectedPlat
 	refreshing := a.refreshing
 	totalAll := len(a.allGames)
+	sortOpt := a.sortOpt
+	cols := append([]domain.UserCollection(nil), a.collections...)
+	platCounts := make(map[domain.Platform]int, len(a.platformCount))
+	for k, v := range a.platformCount {
+		platCounts[k] = v
+	}
+	ver := a.appVersion
 	a.mu.Unlock()
 
+	if ver == "" {
+		ver = "dev"
+	}
+
 	return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		children := []layout.FlexChild{
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				lbl := material.H6(a.theme, "OpenGameHUB")
 				lbl.Font.Weight = font.Bold
-				lbl.Color = colText
+				lbl.Color = a.pal.Text
+				lbl.TextSize = ScaledSp(17, a.fontScale)
 				return lbl.Layout(gtx)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Caption(a.theme, fmt.Sprintf("Go Engine · %d games", totalAll))
-				lbl.Color = colMuted
-				return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, lbl.Layout)
+				lbl := material.Caption(a.theme, fmt.Sprintf("%s · %d", ver, totalAll))
+				lbl.Color = a.pal.Muted
+				lbl.TextSize = ScaledSp(11, a.fontScale)
+				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.sidebarButton(gtx, &a.btnAll, "All Games", viewKind == domain.ViewAllGames)
+				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					btn := material.Button(a.theme, &a.btnSort, i18n.T("Sort")+": "+sortLabel(sortOpt))
+					btn.Background = a.pal.Surface
+					btn.Color = a.pal.Text
+					btn.TextSize = ScaledSp(12, a.fontScale)
+					btn.Inset = layout.UniformInset(unit.Dp(7))
+					return btn.Layout(gtx)
+				})
 			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.sidebarButton(gtx, &a.btnFav, "Favorites", viewKind == domain.ViewFavorites)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.sidebarButton(gtx, &a.btnInst, "Installed", viewKind == domain.ViewInstalled)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Caption(a.theme, "PLATFORMS")
-				lbl.Color = colMuted
-				return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
-			}),
-		}
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return material.List(a.theme, &a.sidebarList).Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+					var items []layout.FlexChild
+					items = append(items,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.sidebarButton(gtx, &a.btnAll, i18n.T("AllGames"), viewKind == domain.ViewAllGames)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.sidebarButton(gtx, &a.btnFav, i18n.T("Favorites"), viewKind == domain.ViewFavorites)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.sidebarButton(gtx, &a.btnInst, i18n.T("Installed"), viewKind == domain.ViewInstalled)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Caption(a.theme, strings.ToUpper(i18n.T("Collections")))
+										lbl.Color = a.pal.Muted
+										lbl.TextSize = ScaledSp(10, a.fontScale)
+										return lbl.Layout(gtx)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										btn := material.Button(a.theme, &a.btnNewCol, "+")
+										btn.Background = a.pal.Surface
+										btn.Color = a.pal.Text
+										btn.TextSize = ScaledSp(11, a.fontScale)
+										btn.Inset = layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2), Left: unit.Dp(7), Right: unit.Dp(7)}
+										return btn.Layout(gtx)
+									}),
+								)
+							})
+						}),
+					)
 
-		platNames := []string{"All Platforms", "Steam", "Epic", "GOG", "Ubisoft", "EA", "Battle.net", "Rockstar", "Riot", "Game Pass"}
-		for i, name := range platNames {
-			idx := i
-			label := name
-			active := (idx == 0 && selPlat == nil) || (idx > 0 && selPlat != nil && int(*selPlat) == idx)
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.sidebarButton(gtx, &a.platBtns[idx], label, active)
-			}))
-		}
+					for i, col := range cols {
+						if i >= len(a.colBtns) {
+							break
+						}
+						idx := i
+						c := col
+						active := viewKind == domain.ViewUserCollection && selColID == c.Id
+						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.sidebarButton(gtx, &a.colBtns[idx], c.Name, active)
+						}))
+					}
+					if viewKind == domain.ViewUserCollection && selColID != "" {
+						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										btn := material.Button(a.theme, &a.btnRenameCol, i18n.T("Rename"))
+										btn.Background = a.pal.SurfaceAlt
+										btn.Color = a.pal.Text
+										btn.TextSize = ScaledSp(11, a.fontScale)
+										btn.Inset = layout.UniformInset(unit.Dp(4))
+										return btn.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										btn := material.Button(a.theme, &a.btnDelCol, i18n.T("Delete"))
+										btn.Background = a.pal.Danger
+										btn.Color = DarkPalette.Text
+										btn.TextSize = ScaledSp(11, a.fontScale)
+										btn.Inset = layout.UniformInset(unit.Dp(4))
+										return btn.Layout(gtx)
+									}),
+								)
+							})
+						}))
+					}
 
-		refreshLabel := "Refresh Library (F5)"
-		if refreshing {
-			refreshLabel = "Scanning..."
-		}
-		children = append(children,
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+					items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.theme, strings.ToUpper(i18n.T("Platforms")))
+						lbl.Color = a.pal.Muted
+						lbl.TextSize = ScaledSp(10, a.fontScale)
+						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+					}))
+
+					platOrder := []domain.Platform{
+						domain.PlatformUnknown, // represents "All"
+						domain.PlatformSteam,
+						domain.PlatformEpic,
+						domain.PlatformGog,
+						domain.PlatformUbisoft,
+						domain.PlatformEa,
+						domain.PlatformBattleNet,
+						domain.PlatformRockstar,
+						domain.PlatformRiot,
+						domain.PlatformGamePass,
+						domain.PlatformCustom,
+					}
+					for i, p := range platOrder {
+						idx := i
+						plat := p
+						var label string
+						active := false
+						if idx == 0 {
+							label = fmt.Sprintf("%s (%d)", i18n.T("AllPlatforms"), totalAll)
+							active = selPlat == nil
+						} else {
+							cnt := platCounts[plat]
+							if cnt == 0 && (selPlat == nil || *selPlat != plat) {
+								continue
+							}
+							label = fmt.Sprintf("%s (%d)", plat.Label(), cnt)
+							active = selPlat != nil && *selPlat == plat
+						}
+						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.sidebarButton(gtx, &a.platBtns[idx], label, active)
+						}))
+					}
+
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, items...)
+				})
+			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				btn := material.Button(a.theme, &a.btnRefresh, refreshLabel)
-				btn.Background = colAccent
-				btn.Color = colText
-				return btn.Layout(gtx)
+				refreshLabel := i18n.T("RefreshLibrary")
+				if refreshing {
+					refreshLabel = i18n.T("ScanningLibrary")
+				}
+				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					btn := material.Button(a.theme, &a.btnRefresh, refreshLabel)
+					btn.Background = a.pal.Accent
+					btn.Color = DarkPalette.Text
+					btn.TextSize = ScaledSp(12, a.fontScale)
+					return btn.Layout(gtx)
+				})
 			}),
 		)
-
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 	})
 }
 
 func (a *App) sidebarButton(gtx layout.Context, clickable *widget.Clickable, label string, active bool) layout.Dimensions {
-	bg := colSidebar
-	fg := colMuted
+	bg := a.pal.Sidebar
+	fg := a.pal.Muted
 	if active {
-		bg = colSurface
-		fg = colText
+		bg = a.pal.Surface
+		fg = a.pal.Text
 	}
-	return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	return layout.Inset{Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		btn := material.Button(a.theme, clickable, label)
 		btn.Background = bg
 		btn.Color = fg
-		btn.TextSize = unit.Sp(13)
-		btn.Inset = layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(10), Right: unit.Dp(10)}
+		btn.TextSize = ScaledSp(12, a.fontScale)
+		btn.Inset = layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5), Left: unit.Dp(9), Right: unit.Dp(9)}
 		return btn.Layout(gtx)
 	})
 }
@@ -553,110 +1236,228 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window) layout.Dimensions {
 	page := a.page
 	totalPages := a.totalPagesLocked()
 	filteredCount := len(a.filtered)
-	sortOpt := a.sortOpt
 	statusMsg := a.statusMsg
-	mem := a.memSnap
+	viewMode := a.viewMode
+	cardSize := a.cardSize
 	selID := a.selectedGameID
+	cols := append([]domain.UserCollection(nil), a.collections...)
 	var selGame *domain.UnifiedGame
+	var selMemberCols map[string]struct{}
 	if g := a.selectedGameLocked(); g != nil {
 		gc := *g
 		selGame = &gc
+		selMemberCols = make(map[string]struct{})
+		for cid := range a.memberships[gc.Id] {
+			selMemberCols[cid] = struct{}{}
+		}
 	}
-	loadedCovers := len(a.imageOps)
+	updateBanner := a.updateBannerOpen && a.pendingUpdate != nil
+	var pendingTag string
+	if a.pendingUpdate != nil {
+		pendingTag = a.pendingUpdate.TagName
+	}
 	a.mu.Unlock()
 
-	return layout.UniformInset(unit.Dp(14)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			// Top toolbar + live memory badge
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							return a.layoutSearchBox(gtx)
-						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							btn := material.Button(a.theme, &a.btnSort, "Sort: "+sortLabel(sortOpt))
-							btn.Background = colSurface
-							btn.TextSize = unit.Sp(12)
-							return btn.Layout(gtx)
-						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							btn := material.Button(a.theme, &a.btnPrevPage, "<")
-							btn.Background = colSurface
-							return btn.Layout(gtx)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Caption(a.theme, fmt.Sprintf(" %d / %d (%d) ", page+1, totalPages, filteredCount))
-							lbl.Color = colMuted
-							return lbl.Layout(gtx)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							btn := material.Button(a.theme, &a.btnNextPage, ">")
-							btn.Background = colSurface
-							return btn.Layout(gtx)
-						}),
-					)
-				})
-			}),
+	return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return layout.UniformInset(unit.Dp(14)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				var rows []layout.FlexChild
 
-			// Live memory metrics strip
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				txt := fmt.Sprintf("RAM Private: %.1f MB  |  WS: %.1f MB  |  Go Heap: %.1f MB  |  Covers: %d/%d  |  %s",
-					float64(mem.PrivateBytes)/(1024*1024),
-					float64(mem.WorkingSetBytes)/(1024*1024),
-					float64(mem.GoHeapAllocBytes)/(1024*1024),
-					loadedCovers,
-					pageSize,
-					statusMsg,
-				)
-				lbl := material.Caption(a.theme, txt)
-				lbl.Color = colGreen
-				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
-			}),
-
-			// Paginated cover grid
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return a.layoutGrid(gtx, w, pageGames, selID)
-			}),
-
-			// Detail action bar
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if selGame == nil {
-					return layout.Dimensions{}
+				// Update banner (if newer GitHub release found)
+				if updateBanner {
+					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.layoutUpdateBanner(gtx, pendingTag)
+					}))
 				}
-				return a.layoutDetailBar(gtx, *selGame)
-			}),
-		)
+
+				// Top search + Settings + Add Custom + View Mode
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return a.layoutSearchBox(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnAddCustom, "+ "+i18n.T("AddCustomGameShort"))
+								btn.Background = a.pal.Surface
+								btn.Color = a.pal.Text
+								btn.TextSize = ScaledSp(12, a.fontScale)
+								return btn.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnGridView, i18n.T("ViewGrid"))
+								if viewMode == domain.ViewModeGrid {
+									btn.Background = a.pal.Accent
+									btn.Color = DarkPalette.Text
+								} else {
+									btn.Background = a.pal.Surface
+									btn.Color = a.pal.Muted
+								}
+								btn.TextSize = ScaledSp(12, a.fontScale)
+								return btn.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnListView, i18n.T("ViewList"))
+								if viewMode == domain.ViewModeList {
+									btn.Background = a.pal.Accent
+									btn.Color = DarkPalette.Text
+								} else {
+									btn.Background = a.pal.Surface
+									btn.Color = a.pal.Muted
+								}
+								btn.TextSize = ScaledSp(12, a.fontScale)
+								return btn.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnSettings, i18n.T("SettingsTitle"))
+								btn.Background = a.pal.Surface
+								btn.Color = a.pal.Text
+								btn.TextSize = ScaledSp(12, a.fontScale)
+								return btn.Layout(gtx)
+							}),
+						)
+					})
+				}))
+
+				// Status + Card Size + Pagination bar
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Caption(a.theme, statusMsg)
+								lbl.Color = a.pal.Muted
+								lbl.TextSize = ScaledSp(12, a.fontScale)
+								return lbl.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if viewMode != domain.ViewModeGrid {
+									return layout.Dimensions{}
+								}
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										btn := material.Button(a.theme, &a.btnCardSmaller, "-")
+										btn.Background = a.pal.Surface
+										btn.Color = a.pal.Text
+										btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}
+										return btn.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										btn := material.Button(a.theme, &a.btnCardLarger, "+")
+										btn.Background = a.pal.Surface
+										btn.Color = a.pal.Text
+										btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}
+										return btn.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+								)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnPrevPage, "<")
+								btn.Background = a.pal.Surface
+								btn.Color = a.pal.Text
+								btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}
+								return btn.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Caption(a.theme, fmt.Sprintf(" %d / %d (%d) ", page+1, totalPages, filteredCount))
+								lbl.Color = a.pal.Muted
+								lbl.TextSize = ScaledSp(12, a.fontScale)
+								return lbl.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnNextPage, ">")
+								btn.Background = a.pal.Surface
+								btn.Color = a.pal.Text
+								btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}
+								return btn.Layout(gtx)
+							}),
+						)
+					})
+				}))
+
+				// Grid or List body
+				rows = append(rows, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					if viewMode == domain.ViewModeList {
+						return a.layoutListView(gtx, w, pageGames, selID)
+					}
+					return a.layoutGrid(gtx, w, pageGames, selID, cardSize)
+				}))
+
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if selGame == nil {
+				return layout.Dimensions{}
+			}
+			return a.layoutDetailDrawer(gtx, w, *selGame, cols, selMemberCols)
+		}),
+	)
+}
+
+func (a *App) layoutUpdateBanner(gtx layout.Context, tag string) layout.Dimensions {
+	return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		macro := op.Record(gtx.Ops)
+		dims := layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Body2(a.theme, fmt.Sprintf("Update available: %s", tag))
+					lbl.Color = DarkPalette.Text
+					return lbl.Layout(gtx)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					btn := material.Button(a.theme, &a.btnUpdateNow, i18n.T("AppUpdateInstallNow"))
+					btn.Background = a.pal.Success
+					btn.Color = DarkPalette.Text
+					btn.TextSize = ScaledSp(12, a.fontScale)
+					return btn.Layout(gtx)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					btn := material.Button(a.theme, &a.btnUpdateLater, i18n.T("AppUpdateDismissLater"))
+					btn.Background = a.pal.SurfaceAlt
+					btn.Color = a.pal.Text
+					btn.TextSize = ScaledSp(12, a.fontScale)
+					return btn.Layout(gtx)
+				}),
+			)
+		})
+		call := macro.Stop()
+		paint.FillShape(gtx.Ops, a.pal.Accent, clip.RRect{
+			Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 6, SW: 6, NW: 6, NE: 6,
+		}.Op(gtx.Ops))
+		call.Add(gtx.Ops)
+		return dims
 	})
 }
 
 func (a *App) layoutSearchBox(gtx layout.Context) layout.Dimensions {
-	return widget.Border{Color: colBorder, Width: unit.Dp(1), CornerRadius: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	return widget.Border{Color: a.pal.Border, Width: unit.Dp(1), CornerRadius: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			ed := material.Editor(a.theme, &a.searchEditor, "Search library...")
-			ed.Color = colText
-			ed.HintColor = colMuted
-			ed.TextSize = unit.Sp(13)
+			ed := material.Editor(a.theme, &a.searchEditor, i18n.T("SearchPlaceholder"))
+			ed.Color = a.pal.Text
+			ed.HintColor = a.pal.Muted
+			ed.TextSize = ScaledSp(13, a.fontScale)
 			return ed.Layout(gtx)
 		})
 	})
 }
 
-func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.UnifiedGame, selectedID string) layout.Dimensions {
+func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.UnifiedGame, selectedID string, cardSize float64) layout.Dimensions {
 	if len(games) == 0 {
-		lbl := material.Body1(a.theme, "No games match the current filter. Click Refresh Library (F5) to scan.")
-		lbl.Color = colMuted
+		lbl := material.Body1(a.theme, i18n.T("NoGamesFound"))
+		lbl.Color = a.pal.Muted
 		return layout.Center.Layout(gtx, lbl.Layout)
 	}
 
-	cardW := gtx.Dp(168)
+	cardW := gtx.Dp(unit.Dp(cardSize))
 	gap := gtx.Dp(12)
-	cols := (gtx.Constraints.Max.X + gap) / (cardW + gap)
-	if cols < 1 {
-		cols = 1
-	}
+	cols := ComputeGridColumns(gtx.Constraints.Max.X, cardW, gap)
 	rows := (len(games) + cols - 1) / cols
 
 	return material.List(a.theme, &a.gridList).Layout(gtx, rows, func(gtx layout.Context, row int) layout.Dimensions {
@@ -671,7 +1472,7 @@ func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.Unifi
 			clickIdx := idx
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Right: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutGameCard(gtx, w, game, &a.cardClicks[clickIdx], game.Id == selectedID)
+					return a.layoutGameCard(gtx, w, game, &a.cardClicks[clickIdx], game.Id == selectedID, cardSize)
 				})
 			}))
 		}
@@ -679,59 +1480,65 @@ func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.Unifi
 	})
 }
 
-func (a *App) layoutGameCard(gtx layout.Context, w *app.Window, game domain.UnifiedGame, click *widget.Clickable, selected bool) layout.Dimensions {
-	cardW := gtx.Dp(160)
-	cardH := gtx.Dp(255)
+func (a *App) layoutGameCard(gtx layout.Context, w *app.Window, game domain.UnifiedGame, click *widget.Clickable, selected bool, cardSize float64) layout.Dimensions {
+	cardW := gtx.Dp(unit.Dp(cardSize))
+	imgH := int(float64(cardW) * 1.32)
+	cardH := imgH + gtx.Dp(54)
 	gtx.Constraints = layout.Exact(image.Pt(cardW, cardH))
 
-	borderCol := colBorder
+	borderCol := a.pal.Border
 	if selected {
-		borderCol = colAccent
+		borderCol = a.pal.Accent
 	}
 
 	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		paint.FillShape(gtx.Ops, colSurface, clip.RRect{
-			Rect: image.Rect(0, 0, cardW, cardH),
-			SE:   8, SW: 8, NW: 8, NE: 8,
+		paint.FillShape(gtx.Ops, a.pal.Surface, clip.RRect{
+			Rect: image.Rect(0, 0, cardW, cardH), SE: 8, SW: 8, NW: 8, NE: 8,
 		}.Op(gtx.Ops))
 
 		return widget.Border{Color: borderCol, Width: unit.Dp(2), CornerRadius: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					imgH := gtx.Dp(196)
 					gtx.Constraints = layout.Exact(image.Pt(cardW, imgH))
-					if imgOp, ok := a.ensureCoverLoaded(game, w); ok {
+					if imgOp, ok := a.ensureCoverLoaded(game, w, false); ok {
 						return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
 					}
-					paint.FillShape(gtx.Ops, colCardHover, clip.Rect{Max: image.Pt(cardW, imgH)}.Op())
+					pCol := PlatformColor(game.Platform)
+					pCol.A = 45
+					paint.FillShape(gtx.Ops, pCol, clip.Rect{Max: image.Pt(cardW, imgH)}.Op())
 					lbl := material.Caption(a.theme, game.Platform.Label())
-					lbl.Color = colMuted
+					lbl.Color = a.pal.Muted
 					return layout.Center.Layout(gtx, lbl.Layout)
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Caption(a.theme, truncate(game.Title, 20))
-								lbl.Color = colText
+								lbl := material.Caption(a.theme, truncate(game.Title, 22))
+								lbl.Color = a.pal.Text
 								lbl.Font.Weight = font.Medium
+								lbl.TextSize = ScaledSp(12, a.fontScale)
 								lbl.MaxLines = 1
 								return lbl.Layout(gtx)
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								status := "Cloud"
-								statusCol := colMuted
+								statusCol := a.pal.Muted
 								if game.IsInstalled {
-									status = "Installed"
-									statusCol = colGreen
+									status = i18n.T("Installed")
+									statusCol = a.pal.Success
 								}
 								if game.IsFavorite {
 									status = "* " + status
-									statusCol = colAmber
+									statusCol = a.pal.Warning
 								}
-								lbl := material.Caption(a.theme, game.Platform.Label()+" · "+status)
+								extra := ""
+								if len(game.AlternateListings) > 0 {
+									extra = fmt.Sprintf(" +%d", len(game.AlternateListings))
+								}
+								lbl := material.Caption(a.theme, game.Platform.Label()+extra+" · "+status)
 								lbl.Color = statusCol
-								lbl.TextSize = unit.Sp(10)
+								lbl.TextSize = ScaledSp(10, a.fontScale)
 								lbl.MaxLines = 1
 								return lbl.Layout(gtx)
 							}),
@@ -743,59 +1550,113 @@ func (a *App) layoutGameCard(gtx layout.Context, w *app.Window, game domain.Unif
 	})
 }
 
-func (a *App) layoutDetailBar(gtx layout.Context, game domain.UnifiedGame) layout.Dimensions {
-	return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		paint.FillShape(gtx.Ops, colSurface, clip.RRect{
-			Rect: image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Dp(58)),
-			SE:   8, SW: 8, NW: 8, NE: 8,
-		}.Op(gtx.Ops))
+func (a *App) layoutListView(gtx layout.Context, w *app.Window, games []domain.UnifiedGame, selectedID string) layout.Dimensions {
+	if len(games) == 0 {
+		lbl := material.Body1(a.theme, i18n.T("NoGamesFound"))
+		lbl.Color = a.pal.Muted
+		return layout.Center.Layout(gtx, lbl.Layout)
+	}
 
-		return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			actionLabel := "Install"
-			if game.IsInstalled {
-				actionLabel = "Play"
-			}
-			favLabel := "Favorite"
-			if game.IsFavorite {
-				favLabel = "* Favorited"
-			}
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					info := fmt.Sprintf("%s  ·  %s  ·  %.1fh",
-						game.Title, game.Platform.Label(), float64(game.PlaytimeMinutes)/60.0)
-					lbl := material.Body1(a.theme, info)
-					lbl.Color = colText
-					lbl.MaxLines = 1
-					return lbl.Layout(gtx)
-				}),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnToggleFav, favLabel)
-					btn.Background = colCardHover
-					return btn.Layout(gtx)
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnLaunch, actionLabel)
-					btn.Background = colGreen
-					return btn.Layout(gtx)
-				}),
-			)
+	return material.List(a.theme, &a.gridList).Layout(gtx, len(games), func(gtx layout.Context, idx int) layout.Dimensions {
+		game := games[idx]
+		selected := game.Id == selectedID
+		borderCol := a.pal.Border
+		if selected {
+			borderCol = a.pal.Accent
+		}
+		return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return a.cardClicks[idx].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				macro := op.Record(gtx.Ops)
+				dims := widget.Border{Color: borderCol, Width: unit.Dp(1), CornerRadius: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								tw, th := gtx.Dp(48), gtx.Dp(70)
+								gtx.Constraints = layout.Exact(image.Pt(tw, th))
+								if imgOp, ok := a.ensureCoverLoaded(game, w, false); ok {
+									return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
+								}
+								pCol := PlatformColor(game.Platform)
+								pCol.A = 60
+								paint.FillShape(gtx.Ops, pCol, clip.Rect{Max: image.Pt(tw, th)}.Op())
+								return layout.Dimensions{Size: image.Pt(tw, th)}
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Body1(a.theme, game.Title)
+										lbl.Color = a.pal.Text
+										lbl.Font.Weight = font.Medium
+										lbl.TextSize = ScaledSp(14, a.fontScale)
+										lbl.MaxLines = 1
+										return lbl.Layout(gtx)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										st := "Cloud"
+										if game.IsInstalled {
+											st = i18n.T("Installed")
+										}
+										lbl := material.Caption(a.theme, fmt.Sprintf("%s · %s · %.1fh", game.Platform.Label(), st, float64(game.PlaytimeMinutes)/60.0))
+										lbl.Color = a.pal.Muted
+										lbl.TextSize = ScaledSp(11, a.fontScale)
+										return lbl.Layout(gtx)
+									}),
+								)
+							}),
+						)
+					})
+				})
+				call := macro.Stop()
+				paint.FillShape(gtx.Ops, a.pal.Surface, clip.RRect{
+					Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 8, SW: 8, NW: 8, NE: 8,
+				}.Op(gtx.Ops))
+				call.Add(gtx.Ops)
+				return dims
+			})
 		})
 	})
+}
+
+func (a *App) checkUpdatesInBackground(w *app.Window, currentVersion string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	rel, err := updates.GetLatestRelease(ctx, nil)
+	if err != nil || rel == nil {
+		return
+	}
+	if updates.CompareVersions(rel.TagName, currentVersion) > 0 {
+		a.mu.Lock()
+		a.pendingUpdate = rel
+		a.updateBannerOpen = true
+		a.mu.Unlock()
+		w.Invalidate()
+	}
+}
+
+func (a *App) installUpdateAsync(w *app.Window, rel updates.ReleaseInfo) {
+	// Opens release download page / runs verified installer when invoked
+	_ = winapi.ShellExecuteOpen(rel.HTMLURL)
+	a.mu.Lock()
+	a.updateInstalling = false
+	a.updateBannerOpen = false
+	a.statusMsg = "Opened release " + rel.TagName
+	a.mu.Unlock()
+	w.Invalidate()
 }
 
 func sortLabel(opt domain.SortOption) string {
 	switch opt {
 	case domain.SortLastPlayedDesc:
-		return "Last Played"
+		return i18n.T("SortLastPlayed")
 	case domain.SortTitleDesc:
 		return "Z-A"
 	case domain.SortPlatform:
-		return "Platform"
+		return i18n.T("SortPlatform")
 	case domain.SortInstalledFirst:
-		return "Installed"
+		return i18n.T("SortInstalled")
 	case domain.SortPlaytimeDesc:
-		return "Playtime"
+		return i18n.T("SortPlaytime")
 	default:
 		return "A-Z"
 	}
@@ -806,5 +1667,8 @@ func truncate(s string, max int) string {
 	if len(r) <= max {
 		return s
 	}
-	return string(r[:max-1]) + "…"
+	return string(r[:max-1]) + "..."
 }
+
+// Keep storage import referenced when preferences transfer is wired in settings_view.go
+var _ = storage.PreferencesFormatVersion

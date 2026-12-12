@@ -1,0 +1,345 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"gioui.org/app"
+	"gioui.org/layout"
+	"gioui.org/unit"
+	"gioui.org/widget/material"
+
+	"github.com/Davidjc13/OpenGameHUB/internal/domain"
+	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
+	"github.com/Davidjc13/OpenGameHUB/internal/library"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
+	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
+)
+
+func (a *App) openAddCustomGameModalLocked() {
+	a.customTitleEd.SetText("")
+	a.customExeEd.SetText("")
+	a.settingsStatus = ""
+	a.activeModal = modalAddCustomGame
+	if len(a.installedProgs) == 0 {
+		go func() {
+			progs := library.ScanInstalledPrograms()
+			if len(progs) > maxInstalledProgs {
+				progs = progs[:maxInstalledProgs]
+			}
+			a.mu.Lock()
+			a.installedProgs = progs
+			a.mu.Unlock()
+		}()
+	}
+}
+
+func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
+	switch a.activeModal {
+	case modalSettings:
+		a.handleSettingsEventsLocked(gtx, w)
+	case modalNewCollection, modalRenameCollection:
+		if a.btnModalCancel.Clicked(gtx) {
+			a.activeModal = modalNone
+			return
+		}
+		if a.btnModalConfirm.Clicked(gtx) {
+			name := strings.TrimSpace(a.colNameEditor.Text())
+			if name != "" {
+				if a.activeModal == modalNewCollection {
+					_, _ = a.svc.DB.CreateCollection(name)
+				} else if a.renamingColID != "" {
+					_ = a.svc.DB.RenameCollection(a.renamingColID, name)
+				}
+				a.reloadCollectionsLocked()
+			}
+			a.activeModal = modalNone
+		}
+	case modalAddCustomGame:
+		if a.btnModalCancel.Clicked(gtx) {
+			a.activeModal = modalNone
+			return
+		}
+		if a.btnBrowseExe.Clicked(gtx) {
+			go func() {
+				p, ok := winapi.OpenFileDialog(
+					i18n.T("AddCustomGame"),
+					"Executables (*.exe)", "*.exe",
+					"All Files (*.*)", "*.*",
+				)
+				if !ok || p == "" {
+					return
+				}
+				a.mu.Lock()
+				a.customExeEd.SetText(p)
+				a.mu.Unlock()
+				w.Invalidate()
+			}()
+		}
+		for i, prog := range a.installedProgs {
+			if i >= len(a.progPickBtns) {
+				break
+			}
+			if a.progPickBtns[i].Clicked(gtx) {
+				a.customTitleEd.SetText(prog.DisplayName)
+				a.customExeEd.SetText(prog.ExecutablePath)
+			}
+		}
+		if a.btnModalConfirm.Clicked(gtx) {
+			title := strings.TrimSpace(a.customTitleEd.Text())
+			exe := strings.TrimSpace(a.customExeEd.Text())
+			game, err := library.AddCustomGame(a.svc.DB, title, exe)
+			if err != nil {
+				a.settingsStatus = err.Error()
+			} else {
+				a.rawGames = append(a.rawGames, game)
+				a.rebuildGroupedAndFilterLocked()
+				a.selectedGameID = game.Id
+				a.activeModal = modalNone
+				a.statusMsg = "Added custom game: " + game.Title
+			}
+		}
+	case modalStoreChoice:
+		if a.btnModalCancel.Clicked(gtx) {
+			a.activeModal = modalNone
+			return
+		}
+		for i, choice := range a.storeChoiceGames {
+			if i >= len(a.storeChoiceBtns) {
+				break
+			}
+			if a.storeChoiceBtns[i].Clicked(gtx) {
+				a.activeModal = modalNone
+				a.launchGameFromUI(w, choice)
+				return
+			}
+		}
+	case modalSteamSetup:
+		if a.btnModalCancel.Clicked(gtx) {
+			a.activeModal = modalSettings
+			return
+		}
+		if a.btnDetectSteamLocal.Clicked(gtx) {
+			if acc := steam.DetectActiveLocalAccount(""); acc != nil {
+				a.steamIDEd.SetText(acc.SteamID64)
+				a.settingsStatus = "Detected local Steam account: " + acc.PersonaName + " (" + acc.SteamID64 + ")"
+			} else {
+				a.settingsStatus = "Could not detect local Steam loginusers.vdf"
+			}
+		}
+		if a.btnTestSaveSteam.Clicked(gtx) {
+			apiKey := strings.TrimSpace(a.steamKeyEd.Text())
+			steamID := strings.TrimSpace(a.steamIDEd.Text())
+			a.settingsStatus = "Testing Steam Web API..."
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				owned, err := steam.FetchOwnedGames(ctx, apiKey, steamID)
+				cancel()
+				a.mu.Lock()
+				if err != nil {
+					a.settingsStatus = "Steam API error: " + err.Error()
+				} else {
+					a.settingsDraft.SteamApiKey = apiKey
+					a.settingsDraft.SteamId = steamID
+					if a.svc.Settings != nil {
+						_ = a.svc.Settings.Save(a.settingsDraft)
+					}
+					a.settingsStatus = fmt.Sprintf("Steam connected! (%d owned games)", len(owned))
+					a.activeModal = modalSettings
+				}
+				a.mu.Unlock()
+				w.Invalidate()
+			}()
+		}
+	}
+}
+
+func (a *App) layoutActiveModal(gtx layout.Context, _ *app.Window, kind modalKind) layout.Dimensions {
+	switch kind {
+	case modalSettings:
+		return a.layoutSettingsModal(gtx)
+	case modalNewCollection:
+		return a.layoutCollectionNameModal(gtx, i18n.T("NewCollection"))
+	case modalRenameCollection:
+		return a.layoutCollectionNameModal(gtx, i18n.T("Rename"))
+	case modalAddCustomGame:
+		return a.layoutAddCustomGameModal(gtx)
+	case modalStoreChoice:
+		return a.layoutStoreChoiceModal(gtx)
+	case modalSteamSetup:
+		return a.layoutSteamSetupModal(gtx)
+	default:
+		return layout.Dimensions{}
+	}
+}
+
+func (a *App) layoutCollectionNameModal(gtx layout.Context, title string) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 420, 200, title, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.modalTextField(gtx, &a.colNameEditor, i18n.T("CollectionNamePlaceholder"))
+			}),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						btn := material.Button(a.theme, &a.btnModalConfirm, i18n.T("Save"))
+						btn.Background = a.pal.Accent
+						btn.Color = DarkPalette.Text
+						return btn.Layout(gtx)
+					}),
+				)
+			}),
+		)
+	})
+}
+
+func (a *App) layoutAddCustomGameModal(gtx layout.Context) layout.Dimensions {
+	a.mu.Lock()
+	progs := append([]library.InstalledProgram(nil), a.installedProgs...)
+	status := a.settingsStatus
+	a.mu.Unlock()
+
+	return a.layoutModalFrame(gtx, 540, 520, i18n.T("AddCustomGame"), func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.modalTextField(gtx, &a.customTitleEd, "Game Title")
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return a.modalTextField(gtx, &a.customExeEd, `C:\Path\To\Game.exe`)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingActionBtn(gtx, &a.btnBrowseExe, "Browse...")
+					}),
+				)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Caption(a.theme, fmt.Sprintf("Installed Windows programs (%d):", len(progs)))
+				lbl.Color = a.pal.Muted
+				return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+			}),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return material.List(a.theme, &a.dialogList).Layout(gtx, len(progs), func(gtx layout.Context, i int) layout.Dimensions {
+					if i >= len(a.progPickBtns) {
+						return layout.Dimensions{}
+					}
+					return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return a.settingActionBtn(gtx, &a.progPickBtns[i], progs[i].DisplayName)
+					})
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if status == "" {
+					return layout.Dimensions{}
+				}
+				lbl := material.Caption(a.theme, status)
+				lbl.Color = a.pal.Danger
+				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							btn := material.Button(a.theme, &a.btnModalConfirm, i18n.T("AddCustomGameShort"))
+							btn.Background = a.pal.Accent
+							btn.Color = DarkPalette.Text
+							return btn.Layout(gtx)
+						}),
+					)
+				})
+			}),
+		)
+	})
+}
+
+func (a *App) layoutStoreChoiceModal(gtx layout.Context) layout.Dimensions {
+	a.mu.Lock()
+	choices := append([]domain.UnifiedGame(nil), a.storeChoiceGames...)
+	a.mu.Unlock()
+
+	return a.layoutModalFrame(gtx, 440, 340, "Choose Store", func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return material.List(a.theme, &a.dialogList).Layout(gtx, len(choices), func(gtx layout.Context, i int) layout.Dimensions {
+					if i >= len(a.storeChoiceBtns) {
+						return layout.Dimensions{}
+					}
+					c := choices[i]
+					st := "Cloud / Install"
+					if c.IsInstalled {
+						st = "Installed / Play"
+					}
+					return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return a.settingActionBtn(gtx, &a.storeChoiceBtns[i], fmt.Sprintf("%s  ·  %s", c.Platform.Label(), st))
+					})
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+					}),
+				)
+			}),
+		)
+	})
+}
+
+func (a *App) layoutSteamSetupModal(gtx layout.Context) layout.Dimensions {
+	a.mu.Lock()
+	status := a.settingsStatus
+	a.mu.Unlock()
+
+	return a.layoutModalFrame(gtx, 480, 340, i18n.T("SteamWebApi"), func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.settingActionBtn(gtx, &a.btnDetectSteamLocal, "Detect local Steam account")
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.modalTextField(gtx, &a.steamIDEd, "SteamID64 (e.g. 76561198...)")
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.modalTextField(gtx, &a.steamKeyEd, "Steam Web API Key")
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if status == "" {
+					return layout.Dimensions{}
+				}
+				lbl := material.Caption(a.theme, status)
+				lbl.Color = a.pal.Success
+				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+			}),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						btn := material.Button(a.theme, &a.btnTestSaveSteam, "Test & Save")
+						btn.Background = a.pal.Accent
+						btn.Color = DarkPalette.Text
+						return btn.Layout(gtx)
+					}),
+				)
+			}),
+		)
+	})
+}

@@ -84,6 +84,20 @@ func (s *Service) EnrichCovers(ctx context.Context, games []domain.UnifiedGame, 
 	return s.Metadata.EnrichCovers(ctx, games, maxCovers, onProgress)
 }
 
+func (s *Service) SetCustomCover(game *domain.UnifiedGame, sourceImagePath string) error {
+	if s.Metadata == nil {
+		return nil
+	}
+	return s.Metadata.SetCustomCover(game, sourceImagePath)
+}
+
+func (s *Service) ResetCustomCover(ctx context.Context, game *domain.UnifiedGame) (string, error) {
+	if s.Metadata == nil {
+		return "", nil
+	}
+	return s.Metadata.ResetCustomCover(ctx, game)
+}
+
 func (s *Service) ToggleFavorite(gameID string, isFavorite bool) error {
 	return s.DB.SetFavorite(gameID, isFavorite)
 }

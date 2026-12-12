@@ -263,3 +263,28 @@ func (m *MetadataService) commitCover(game *domain.UnifiedGame, cachePath string
 		_ = m.DB.UpdateCoverPath(game.Id, cachePath)
 	}
 }
+
+func (m *MetadataService) SetCustomCover(game *domain.UnifiedGame, sourceImagePath string) error {
+	cachePath := m.CachePathFor(game.Id)
+	if err := NormalizeToCacheFile(sourceImagePath, cachePath); err != nil {
+		return err
+	}
+	game.CoverPath = cachePath
+	game.HasCustomCover = true
+	if m.DB != nil {
+		_ = m.DB.UpdateCoverPath(game.Id, cachePath)
+		_ = m.DB.SetCustomCover(game.Id, true)
+	}
+	return nil
+}
+
+func (m *MetadataService) ResetCustomCover(ctx context.Context, game *domain.UnifiedGame) (string, error) {
+	game.HasCustomCover = false
+	game.CoverPath = ""
+	if m.DB != nil {
+		_ = m.DB.SetCustomCover(game.Id, false)
+		_ = m.DB.UpdateCoverPath(game.Id, "")
+	}
+	_ = os.Remove(m.CachePathFor(game.Id))
+	return m.EnsureCover(ctx, game)
+}
