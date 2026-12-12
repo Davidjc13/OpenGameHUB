@@ -441,7 +441,7 @@ func (a *App) applyConsoleInputLocked(w *app.Window, inp input.ConsoleInput) {
 	case console.EffectActivate:
 		if g := a.consoleFocusedGameLocked(); g != nil {
 			gc := *g
-			a.launchGameFromUI(w, gc)
+			a.requestLaunchOrInstallLocked(w, gc)
 		}
 	case console.EffectMediaToggle:
 		if a.mediaCtrl != nil {
@@ -466,6 +466,12 @@ func (a *App) handleConsoleKeyEventLocked(ke key.Event, w *app.Window) bool {
 
 	if ke.Name == key.NameF11 {
 		a.exitConsoleModeLocked(w)
+		return true
+	}
+	if a.activeModal != modalNone {
+		if ke.Name == key.NameEscape {
+			a.activeModal = modalNone
+		}
 		return true
 	}
 
@@ -604,7 +610,7 @@ func (a *App) handleConsoleEventsLocked(gtx layout.Context, w *app.Window) {
 	if a.console.btnPlay.Clicked(gtx) {
 		if g := a.consoleFocusedGameLocked(); g != nil {
 			gc := *g
-			a.launchGameFromUI(w, gc)
+			a.requestLaunchOrInstallLocked(w, gc)
 		}
 	}
 	if a.console.btnFav.Clicked(gtx) {
@@ -633,7 +639,7 @@ func (a *App) handleConsoleEventsLocked(gtx layout.Context, w *app.Window) {
 			clickedIdx := start + slot
 			if clickedIdx == a.console.nav.GameIndex {
 				gc := a.console.games[clickedIdx]
-				a.launchGameFromUI(w, gc)
+				a.requestLaunchOrInstallLocked(w, gc)
 			} else {
 				a.console.nav.GameIndex = clickedIdx
 				a.console.nav.Menu = console.RegionGames

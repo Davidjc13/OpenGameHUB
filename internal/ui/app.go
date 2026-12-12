@@ -538,13 +538,13 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.console.active {
-		a.handleConsoleEventsLocked(gtx, w)
+	if a.activeModal != modalNone {
+		a.handleModalEventsLocked(gtx, w)
 		return
 	}
 
-	if a.activeModal != modalNone {
-		a.handleModalEventsLocked(gtx, w)
+	if a.console.active {
+		a.handleConsoleEventsLocked(gtx, w)
 		return
 	}
 
@@ -1355,6 +1355,12 @@ func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
 						return a.layoutDevMetricsOverlay(gtx, mem, loadedCovers)
 					})
 				})
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				if activeModal == modalNone {
+					return layout.Dimensions{}
+				}
+				return a.layoutActiveModal(gtx, w, activeModal)
 			}),
 		)
 	}
