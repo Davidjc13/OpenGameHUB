@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
+	"github.com/Davidjc13/OpenGameHUB/internal/covers"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/battlenet"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/ea"
@@ -28,6 +29,7 @@ type Service struct {
 	Bridge    *bridge.Client
 	Legendary *epic.LegendaryClient
 	XboxCloud *xbox.CloudClient
+	Metadata  *covers.MetadataService
 }
 
 type RefreshStats struct {
@@ -49,11 +51,33 @@ func NewService(db *storage.GameDatabase, settings *storage.SettingsService, bri
 		Bridge:    bridgeClient,
 		Legendary: epic.NewLegendaryClient(),
 		XboxCloud: xbox.NewCloudClient(),
+		Metadata:  covers.NewMetadataService(db, settings),
 	}
 }
 
 func (s *Service) LoadCachedGames() ([]domain.UnifiedGame, error) {
-	return s.DB.GetAllGames()
+	games, err := s.DB.GetAllGames()
+	if err != nil {
+		return nil, err
+	}
+	if s.Metadata != nil {
+		s.Metadata.ReconcileCachedCovers(games)
+	}
+	return games, nil
+}
+
+func (s *Service) EnsureCover(ctx context.Context, game *domain.UnifiedGame) (string, error) {
+	if s.Metadata == nil {
+		return "", nil
+	}
+	return s.Metadata.EnsureCover(ctx, game)
+}
+
+func (s *Service) EnrichCovers(ctx context.Context, games []domain.UnifiedGame, maxCovers int, onProgress func(done, total int)) int {
+	if s.Metadata == nil {
+		return 0
+	}
+	return s.Metadata.EnrichCovers(ctx, games, maxCovers, onProgress)
 }
 
 func (s *Service) ToggleFavorite(gameID string, isFavorite bool) error {

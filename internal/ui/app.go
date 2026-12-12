@@ -56,6 +56,7 @@ type App struct {
 	allGames   []domain.UnifiedGame
 	filtered   []domain.UnifiedGame
 	loadingImg map[string]bool
+	failedImg  map[string]bool
 	refreshing bool
 	statusMsg  string
 	memSnap    winapi.MemorySnapshot
@@ -102,6 +103,7 @@ func NewApp(svc *library.Service) *App {
 		coverCache: covers.NewLRUCache(maxCachedCover),
 		decodeSem:  make(chan struct{}, 2), // max 2 concurrent cover decoders
 		loadingImg: make(map[string]bool),
+		failedImg:  make(map[string]bool),
 		viewKind:   domain.ViewAllGames,
 		sortOpt:    domain.SortTitleAsc,
 		cardClicks: make([]widget.Clickable, pageSize),
@@ -301,6 +303,7 @@ func (a *App) runRefreshAsync(w *app.Window) {
 	if err != nil {
 		a.statusMsg = "Refresh failed: " + err.Error()
 	} else {
+		clear(a.failedImg)
 		a.allGames = games
 		a.applyFilterLocked()
 		a.statusMsg = fmt.Sprintf("Synced %d games (%d installed) in %.1fs",
@@ -354,34 +357,61 @@ func (a *App) selectedGameLocked() *domain.UnifiedGame {
 }
 
 func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) *image.RGBA {
-	if game.CoverPath == "" {
-		return nil
-	}
 	if img, ok := a.coverCache.Get(game.Id); ok {
 		return img
 	}
 	a.mu.Lock()
-	if a.loadingImg[game.Id] {
+	if a.loadingImg[game.Id] || a.failedImg[game.Id] {
 		a.mu.Unlock()
 		return nil
 	}
 	a.loadingImg[game.Id] = true
 	a.mu.Unlock()
 
-	go func(id, path string) {
+	go func(g domain.UnifiedGame) {
 		a.decodeSem <- struct{}{}
-		img, err := covers.DecodeThumbnail(path, coverThumbW, coverThumbH)
-		<-a.decodeSem
+		defer func() { <-a.decodeSem }()
+
+		coverPath := g.CoverPath
+		if coverPath == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			resolved, _ := a.svc.EnsureCover(ctx, &g)
+			cancel()
+			coverPath = resolved
+		}
+
+		var img *image.RGBA
+		var err error
+		if coverPath != "" {
+			img, err = covers.DecodeThumbnail(coverPath, coverThumbW, coverThumbH)
+		}
 
 		a.mu.Lock()
-		delete(a.loadingImg, id)
+		delete(a.loadingImg, g.Id)
+		if coverPath != "" && coverPath != g.CoverPath {
+			for i := range a.allGames {
+				if a.allGames[i].Id == g.Id {
+					a.allGames[i].CoverPath = coverPath
+					break
+				}
+			}
+			for i := range a.filtered {
+				if a.filtered[i].Id == g.Id {
+					a.filtered[i].CoverPath = coverPath
+					break
+				}
+			}
+		}
+		if err != nil || img == nil {
+			a.failedImg[g.Id] = true
+		}
 		a.mu.Unlock()
 
 		if err == nil && img != nil {
-			a.coverCache.Put(id, img)
+			a.coverCache.Put(g.Id, img)
 			w.Invalidate()
 		}
-	}(game.Id, game.CoverPath)
+	}(game)
 
 	return nil
 }
