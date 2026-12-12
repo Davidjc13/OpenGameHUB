@@ -141,11 +141,14 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 	}
 
-	// 2. Native Go installed scanners across platforms
+	// 2. Native Go installed scanners across all 9 platforms
 	scanned = append(scanned, steam.ScanInstalled()...)
 	scanned = append(scanned, epic.ScanInstalledManifests()...)
 	scanned = append(scanned, ea.ScanInstalled()...)
 	scanned = append(scanned, battlenet.ScanInstalledFromRegistry()...)
+	scanned = append(scanned, ubisoft.ScanInstalled()...)
+	scanned = append(scanned, riot.ScanInstalled()...)
+	scanned = append(scanned, rockstar.ScanInstalled()...)
 	scanned = append(scanned, xbox.ScanInstalled()...)
 
 	gogDB := gog.DefaultDatabasePath()
@@ -264,7 +267,8 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 	// 4. Preserve cached cloud entries for providers that failed during this refresh
 	scanned = PreserveCatalogEntriesForFailedProviders(scanned, existing, failedCloud)
 
-	// 5. Deduplicate + enrich Steam playtime + enrich platform catalog cover URLs
+	// 5. Filter Epic wrappers, deduplicate, enrich Steam playtime & platform catalog cover URLs
+	scanned = FilterEpicWrappers(scanned)
 	merged := Deduplicate(scanned)
 	if len(ownedSteam) > 0 {
 		playtimeByApp := make(map[string]steam.OwnedGame, len(ownedSteam))

@@ -111,10 +111,39 @@ func isCatalogGameID(id string) bool {
 		strings.HasPrefix(lower, "epic:legendary:")
 }
 
+// FilterEpicWrappers removes installed Epic entries whose normalized title matches
+// an installed native launcher entry (Riot, Ubisoft, EA, Battle.net, or Rockstar).
+func FilterEpicWrappers(games []domain.UnifiedGame) []domain.UnifiedGame {
+	nativeTitles := make(map[string]struct{})
+	for _, g := range games {
+		if !g.IsInstalled {
+			continue
+		}
+		switch g.Platform {
+		case domain.PlatformRiot, domain.PlatformUbisoft, domain.PlatformEa, domain.PlatformBattleNet, domain.PlatformRockstar:
+			nativeTitles[strings.ToLower(NormalizeTitle(g.Title))] = struct{}{}
+		}
+	}
+	if len(nativeTitles) == 0 {
+		return games
+	}
+	out := make([]domain.UnifiedGame, 0, len(games))
+	for _, g := range games {
+		if g.Platform == domain.PlatformEpic && g.IsInstalled {
+			if _, wrapped := nativeTitles[strings.ToLower(NormalizeTitle(g.Title))]; wrapped {
+				continue
+			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
 var uniqueIDPrefixes = []string{
 	"ea:catalog:",
 	"ea:path:",
 	"ubisoft:catalog:",
+	"ubisoft:path:",
 	"gog:catalog:",
 	"gog:path:",
 	"steam:",
@@ -123,7 +152,9 @@ var uniqueIDPrefixes = []string{
 	"gamepass:catalog:",
 	"gamepass:path:",
 	"rockstar:catalog:",
+	"rockstar:path:",
 	"riot:catalog:",
+	"riot:path:",
 	"battlenet:catalog:",
 	"battlenet:registry:",
 }
