@@ -41,11 +41,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $scFlag = if ($SelfContainedHelpers) { "true" } else { "false" }
 
-Write-Host "Publishing ephemeral C# bridge (tools/bridge/ogh-bridge.exe, self-contained=$scFlag)..." -ForegroundColor Cyan
-dotnet publish bridge/OghCSharpBridge/OghCSharpBridge.csproj `
-    -c Release -r win-x64 --self-contained $scFlag `
-    -o (Join-Path $OutputDir "tools\bridge")
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Clean up any stale C# bridge output from pre-Phase 4 builds
+$legacyBridgeDir = Join-Path $OutputDir "tools\bridge"
+if (Test-Path -LiteralPath $legacyBridgeDir) {
+    Remove-Item -LiteralPath $legacyBridgeDir -Recurse -Force
+}
 
 Write-Host "Publishing ephemeral WebView2 auth host (tools/auth/ogh-auth.exe, self-contained=$scFlag)..." -ForegroundColor Cyan
 dotnet publish bridge/OghAuthHost/OghAuthHost.csproj `

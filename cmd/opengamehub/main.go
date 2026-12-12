@@ -10,7 +10,6 @@ import (
 	"gioui.org/app"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/auth"
-	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/library"
 	"github.com/Davidjc13/OpenGameHUB/internal/logging"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
@@ -44,7 +43,6 @@ func main() {
 	debug.SetMemoryLimit(32 << 20)
 
 	dbPath := flag.String("db", "", "Path to library.db")
-	bridgePath := flag.String("bridge", "", "Optional path to ogh-bridge.exe")
 	startConsole := flag.Bool("console", false, "Start directly in fullscreen Console Mode")
 	benchSec := flag.Int("bench-seconds", 0, "If > 0, print memory stats after N seconds and exit")
 	benchToggle := flag.Bool("bench-console-toggle", false, "When bench-seconds > 0, toggle Desktop -> Console Mode -> Desktop mid-session")
@@ -72,7 +70,7 @@ func main() {
 	defer db.Close()
 
 	settings := storage.NewSettingsService("", "")
-	svc := library.NewService(db, settings, bridge.NewClient(*bridgePath))
+	svc := library.NewService(db, settings)
 
 	gui := ui.NewApp(svc)
 	gui.LoadInitial()

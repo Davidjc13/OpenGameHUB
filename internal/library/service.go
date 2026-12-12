@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/covers"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/battlenet"
@@ -25,12 +24,11 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
-// Service orchestrates cached library reads, all 9 platform providers (native Go + ephemeral C# bridge),
+// Service orchestrates cached library reads, all 9 platform providers (100% native Go scanners),
 // deduplication, cover URL enrichment, persistence, and post-sync memory release.
 type Service struct {
 	DB        *storage.GameDatabase
 	Settings  *storage.SettingsService
-	Bridge    *bridge.Client
 	Legendary *epic.LegendaryClient
 	XboxCloud *xbox.CloudClient
 	Metadata  *covers.MetadataService
@@ -40,19 +38,14 @@ type RefreshStats struct {
 	TotalGames       int
 	InstalledGames   int
 	CloudGames       int
-	BridgeUsed       bool
 	Duration         time.Duration
 	PlatformFailures []string
 }
 
-func NewService(db *storage.GameDatabase, settings *storage.SettingsService, bridgeClient *bridge.Client) *Service {
-	if bridgeClient == nil {
-		bridgeClient = bridge.NewClient("")
-	}
+func NewService(db *storage.GameDatabase, settings *storage.SettingsService) *Service {
 	return &Service{
 		DB:        db,
 		Settings:  settings,
-		Bridge:    bridgeClient,
 		Legendary: epic.NewLegendaryClient(),
 		XboxCloud: xbox.NewCloudClient(),
 		Metadata:  covers.NewMetadataService(db, settings),
@@ -125,23 +118,7 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 	}
 
-	// 1. Ephemeral C# bridge for GameLib.NET & GameFinder.Xbox (exits immediately after JSON)
-	if s.Bridge != nil && s.Bridge.IsAvailable() {
-		stats.BridgeUsed = true
-		if bridgeInstalled, err := s.Bridge.ScanInstalled(ctx); err == nil {
-			scanned = append(scanned, bridgeInstalled...)
-		} else {
-			stats.PlatformFailures = append(stats.PlatformFailures, "bridge-installed: "+err.Error())
-		}
-
-		if xboxRaw, err := s.Bridge.ScanXbox(ctx); err == nil {
-			scanned = append(scanned, xbox.ConvertBridgeEntries(xboxRaw)...)
-		} else {
-			stats.PlatformFailures = append(stats.PlatformFailures, "bridge-xbox: "+err.Error())
-		}
-	}
-
-	// 2. Native Go installed scanners across all 9 platforms
+	// 1. Native Go installed scanners across all 9 platforms
 	scanned = append(scanned, steam.ScanInstalled()...)
 	scanned = append(scanned, epic.ScanInstalledManifests()...)
 	scanned = append(scanned, ea.ScanInstalled()...)
@@ -237,8 +214,8 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		stats.PlatformFailures = append(stats.PlatformFailures, "ubisoft-cloud: "+err.Error())
 	}
 
-	// 3.5 EA cloud (ephemeral bridge GameFinder decrypt + EA log fallback)
-	if eaCloud, err := ea.ScanCloudGames(ctx, s.Bridge, scanned); err == nil {
+	// 3.5 EA cloud (native Go SHA3-256/AES-256-CBC InstallInfo decrypt + EA log fallback)
+	if eaCloud, err := ea.ScanCloudGames(scanned); err == nil {
 		scanned = append(scanned, eaCloud...)
 	} else {
 		failedCloud[domain.PlatformEa] = true

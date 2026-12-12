@@ -1,14 +1,11 @@
 package xbox
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/xml"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 )
 
@@ -108,60 +105,6 @@ func IsGameManifest(info ManifestInfo) bool {
 		}
 	}
 	return strings.TrimSpace(info.Executable) != ""
-}
-
-// ConvertBridgeEntries enriches raw GameFinder.Xbox paths using Go's native XboxManifestReader.
-func ConvertBridgeEntries(entries []bridge.XboxGameDTO) []domain.UnifiedGame {
-	seen := make(map[string]struct{})
-	var games []domain.UnifiedGame
-
-	for _, entry := range entries {
-		manifestPath := ResolveManifestPath(entry.Path)
-		if manifestPath == "" {
-			continue
-		}
-		meta, err := ReadManifest(manifestPath)
-		if err != nil || !IsGameManifest(meta) {
-			continue
-		}
-
-		normPath := domain.NormalizeInstallPath(entry.Path)
-		if normPath == "" {
-			normPath = strings.ToLower(entry.Path)
-		}
-		if _, dup := seen[normPath]; dup {
-			continue
-		}
-		seen[normPath] = struct{}{}
-
-		title := meta.DisplayName
-		if title == "" {
-			title = strings.TrimSpace(entry.DisplayName)
-		}
-		if title == "" {
-			continue
-		}
-
-		sum := sha256.Sum256([]byte(normPath))
-		id := "gamepass:path:" + hex.EncodeToString(sum[:])[:16]
-
-		spec := domain.ExecutableLaunch(entry.Path)
-		if exe := resolveXboxExecutable(entry.Path, meta.Executable); exe != "" {
-			spec = domain.ExecutableLaunch(exe, entry.Path)
-		}
-
-		games = append(games, domain.UnifiedGame{
-			Id:              id,
-			Platform:        domain.PlatformGamePass,
-			PlatformGameId:  entry.Id,
-			Title:           title,
-			IsInstalled:     true,
-			InstallPath:     entry.Path,
-			CatalogCoverUrl: meta.CoverPath,
-			LaunchSpec:      spec,
-		})
-	}
-	return games
 }
 
 func resolveXboxExecutable(installPath, manifestExe string) string {

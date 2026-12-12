@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/library"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
@@ -27,7 +26,6 @@ func main() {
 	runScan := flag.Bool("scan", false, "Run a full refresh scan across all 9 providers")
 	diffPath := flag.String("diff", "", "Shadow-scan into a temp DB and compare parity against this reference library.db")
 	enrichMax := flag.Int("enrich-covers", 0, "Download up to N missing covers after scan/load (-1 for all)")
-	bridgePath := flag.String("bridge", "", "Optional path to ogh-bridge.exe")
 	flag.Parse()
 
 	startMem := winapi.CaptureMemorySnapshot()
@@ -55,7 +53,7 @@ func main() {
 	defer db.Close()
 
 	settings := storage.NewSettingsService("", "")
-	svc := library.NewService(db, settings, bridge.NewClient(*bridgePath))
+	svc := library.NewService(db, settings)
 
 	var games []domain.UnifiedGame
 	if *runScan {
@@ -65,7 +63,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "refresh failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Mode: FULL SCAN (all 9 providers, bridge=%v)\n", stats.BridgeUsed)
+		fmt.Println("Mode: FULL SCAN (all 9 providers, 100% native Go)")
 		for _, f := range stats.PlatformFailures {
 			fmt.Printf("  warn: %s\n", f)
 		}

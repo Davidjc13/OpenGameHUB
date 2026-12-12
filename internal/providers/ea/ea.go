@@ -1,7 +1,6 @@
 package ea
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +15,6 @@ import (
 
 	"golang.org/x/sys/windows/registry"
 
-	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 )
 
@@ -213,8 +211,8 @@ func ParseInstallerDataXML(raw []byte) (title, contentID string) {
 }
 
 // ScanCloudGames decrypts EA's InstallInfo natively in pure Go (hardware fingerprint + SHA3-256 + AES-256-CBC),
-// falling back to the legacy bridge (if supplied) and EA Desktop logs if decryption fails.
-func ScanCloudGames(ctx context.Context, bridgeClient *bridge.Client, installed []domain.UnifiedGame) ([]domain.UnifiedGame, error) {
+// falling back to EA Desktop logs if decryption fails.
+func ScanCloudGames(installed []domain.UnifiedGame) ([]domain.UnifiedGame, error) {
 	if FindEaDesktopExecutable() == "" {
 		return nil, nil
 	}
@@ -223,10 +221,6 @@ func ScanCloudGames(ctx context.Context, bridgeClient *bridge.Client, installed 
 	if isPath := GetInstallInfoPath(); isPath != "" {
 		if plaintext, err := DecryptInstallInfoFileNative(isPath); err == nil {
 			entries = ParseInstallInfoJSON(plaintext)
-		} else if bridgeClient != nil && bridgeClient.IsAvailable() {
-			if plaintext, err := bridgeClient.DecryptEaInstallInfo(ctx, isPath); err == nil {
-				entries = ParseInstallInfoJSON(plaintext)
-			}
 		}
 	}
 	if len(entries) == 0 {
