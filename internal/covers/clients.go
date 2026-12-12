@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
 )
 
 var (
@@ -94,6 +95,9 @@ func isUsableLocalImage(p string) bool {
 
 // SearchSteamStoreCovers queries Steam Store search API to find a matching AppID cover.
 func SearchSteamStoreCovers(ctx context.Context, client *http.Client, title string) []string {
+	if client == nil {
+		return nil
+	}
 	q := strings.TrimSpace(domain.NormalizeTitle(title))
 	if q == "" {
 		return nil
@@ -115,8 +119,9 @@ func SearchSteamStoreCovers(ctx context.Context, client *http.Client, title stri
 
 	var payload struct {
 		Items []struct {
-			ID   int    `json:"id"`
-			Name string `json:"name"`
+			ID        int    `json:"id"`
+			Name      string `json:"name"`
+			TinyImage string `json:"tiny_image"`
 		} `json:"items"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&payload) != nil || len(payload.Items) == 0 {
@@ -124,25 +129,56 @@ func SearchSteamStoreCovers(ctx context.Context, client *http.Client, title stri
 	}
 
 	want := strings.ToLower(q)
-	bestID := 0
-	for _, it := range payload.Items {
+	bestIdx := -1
+	for i, it := range payload.Items {
 		if strings.ToLower(domain.NormalizeTitle(it.Name)) == want {
-			bestID = it.ID
+			bestIdx = i
 			break
 		}
 	}
-	if bestID == 0 {
-		bestID = payload.Items[0].ID
+	if bestIdx < 0 {
+		bestIdx = 0
 	}
-	idStr := strconv.Itoa(bestID)
-	return []string{
-		"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + idStr + "/library_600x900.jpg",
-		"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + idStr + "/header.jpg",
+	best := payload.Items[bestIdx]
+	if best.ID <= 0 {
+		return nil
 	}
+
+	idStr := strconv.Itoa(best.ID)
+	var urls []string
+	seen := make(map[string]struct{})
+	add := func(u string) {
+		u = normalizeHTTPSURL(u)
+		if u == "" {
+			return
+		}
+		key := strings.ToLower(u)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		urls = append(urls, u)
+	}
+
+	add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + idStr + "/library_600x900.jpg")
+	add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + idStr + "/header.jpg")
+	for _, u := range steam.FetchStoreCoverURLs(ctx, client, idStr) {
+		add(u)
+	}
+	if tiny := strings.TrimSpace(best.TinyImage); tiny != "" {
+		if idx := strings.IndexByte(tiny, '?'); idx >= 0 {
+			tiny = tiny[:idx]
+		}
+		add(tiny)
+	}
+	return urls
 }
 
 // SearchWikipediaCover finds a Wikimedia thumbnail via Wikipedia's MediaWiki API as a free fallback.
 func SearchWikipediaCover(ctx context.Context, client *http.Client, title string) string {
+	if client == nil {
+		return ""
+	}
 	q := strings.TrimSpace(domain.NormalizeTitle(title))
 	if q == "" {
 		return ""
@@ -280,6 +316,9 @@ func (c *IgdbClient) ensureToken(ctx context.Context, clientID, clientSecret str
 
 // SearchSteamGridDB queries SteamGridDB v2 when the user configured an API key.
 func SearchSteamGridDB(ctx context.Context, client *http.Client, apiKey, title string) string {
+	if client == nil {
+		return ""
+	}
 	apiKey = strings.TrimSpace(apiKey)
 	q := strings.TrimSpace(domain.NormalizeTitle(title))
 	if apiKey == "" || q == "" {

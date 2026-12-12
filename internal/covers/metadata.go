@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/battlenet"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/riot"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/rockstar"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 )
 
@@ -20,12 +22,13 @@ import (
 // downloads missing covers across all platforms with bounded concurrency (max 2),
 // and persists CoverPath updates to SQLite.
 type MetadataService struct {
-	DB         *storage.GameDatabase
-	Settings   *storage.SettingsService
-	HTTP       *http.Client
-	Downloader *SafeDownloader
-	IGDB       *IgdbClient
-	CacheDir   string
+	DB                  *storage.GameDatabase
+	Settings            *storage.SettingsService
+	HTTP                *http.Client
+	Downloader          *SafeDownloader
+	IGDB                *IgdbClient
+	CacheDir            string
+	FindSteamLocalCover func(appID string) string
 }
 
 func NewMetadataService(db *storage.GameDatabase, settings *storage.SettingsService) *MetadataService {
@@ -83,10 +86,21 @@ func (m *MetadataService) EnsureCover(ctx context.Context, game *domain.UnifiedG
 	}
 
 	cachePath := m.CachePathFor(game.Id)
+
+	// Level 0 (0 network): game install dir local cover, Steam appcache/librarycache, local catalog cover.
 	if local := FindLocalCover(game.InstallPath); local != "" {
 		if err := NormalizeToCacheFile(local, cachePath); err == nil {
 			m.commitCover(game, cachePath)
 			return cachePath, nil
+		}
+	}
+
+	if game.Platform == domain.PlatformSteam && isNumericSteamAppID(game.PlatformGameId) {
+		if localSteam := m.findSteamLocalCover(game.PlatformGameId); localSteam != "" {
+			if err := NormalizeToCacheFile(localSteam, cachePath); err == nil {
+				m.commitCover(game, cachePath)
+				return cachePath, nil
+			}
 		}
 	}
 
@@ -99,16 +113,54 @@ func (m *MetadataService) EnsureCover(ctx context.Context, game *domain.UnifiedG
 		return cachePath, nil
 	}
 
+	tried := make(map[string]struct{})
+
+	// Level 1 (fast deterministic CDN): CatalogCoverUrl + deterministic platform URLs.
+	if m.tryDownloadURLs(ctx, m.deterministicCoverURLs(*game), tried, cachePath) {
+		m.commitCover(game, cachePath)
+		return cachePath, nil
+	}
+
+	// Level 2 (lazy fallbacks — ONLY queried when Level 0 & Level 1 all failed).
+	httpClient := m.httpClient()
+
+	// 2.1 Steam Store appdetails API (handles newer hash-based Steam CDN URLs).
+	if game.Platform == domain.PlatformSteam && isNumericSteamAppID(game.PlatformGameId) {
+		if m.tryDownloadURLs(ctx, steam.FetchStoreCoverURLs(ctx, httpClient, game.PlatformGameId), tried, cachePath) {
+			m.commitCover(game, cachePath)
+			return cachePath, nil
+		}
+	}
+
+	// 2.2 Optional user-configured metadata APIs (IGDB, SteamGridDB).
 	var curSettings domain.AppSettings
 	if m.Settings != nil {
 		curSettings = m.Settings.Current()
 	}
+	if curSettings.IsIgdbConfigured() && m.IGDB != nil {
+		if u := m.IGDB.FindCoverURL(ctx, curSettings.IgdbClientId, curSettings.IgdbClientSecret, game.Title); u != "" {
+			if m.tryDownloadURLs(ctx, []string{u}, tried, cachePath) {
+				m.commitCover(game, cachePath)
+				return cachePath, nil
+			}
+		}
+	}
+	if curSettings.IsSteamGridDbConfigured() {
+		if u := SearchSteamGridDB(ctx, httpClient, curSettings.SteamGridDbApiKey, game.Title); u != "" {
+			if m.tryDownloadURLs(ctx, []string{u}, tried, cachePath) {
+				m.commitCover(game, cachePath)
+				return cachePath, nil
+			}
+		}
+	}
 
-	for _, rawURL := range m.ResolveCoverURLs(ctx, *game, curSettings) {
-		dlCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := m.Downloader.DownloadAndNormalize(dlCtx, rawURL, cachePath)
-		cancel()
-		if err == nil {
+	// 2.3 Free search fallbacks (ALWAYS reachable on failure).
+	if m.tryDownloadURLs(ctx, SearchSteamStoreCovers(ctx, httpClient, game.Title), tried, cachePath) {
+		m.commitCover(game, cachePath)
+		return cachePath, nil
+	}
+	if wikiURL := SearchWikipediaCover(ctx, httpClient, game.Title); wikiURL != "" {
+		if m.tryDownloadURLs(ctx, []string{wikiURL}, tried, cachePath) {
 			m.commitCover(game, cachePath)
 			return cachePath, nil
 		}
@@ -189,16 +241,17 @@ func (m *MetadataService) EnrichCovers(
 	return downloaded
 }
 
-func (m *MetadataService) ResolveCoverURLs(ctx context.Context, game domain.UnifiedGame, settings domain.AppSettings) []string {
+func (m *MetadataService) deterministicCoverURLs(game domain.UnifiedGame) []string {
 	var urls []string
 	seen := make(map[string]struct{})
-	add := func(u string) {
-		u = strings.TrimSpace(u)
-		if u == "" || !strings.HasPrefix(strings.ToLower(u), "https://") {
+	add := func(raw string) {
+		u := normalizeHTTPSURL(raw)
+		if u == "" {
 			return
 		}
-		if _, ok := seen[u]; !ok {
-			seen[u] = struct{}{}
+		key := strings.ToLower(u)
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
 			urls = append(urls, u)
 		}
 	}
@@ -209,7 +262,7 @@ func (m *MetadataService) ResolveCoverURLs(ctx context.Context, game domain.Unif
 	// 2. Platform-specific deterministic cover URLs
 	switch game.Platform {
 	case domain.PlatformSteam:
-		if id := strings.TrimSpace(game.PlatformGameId); id != "" {
+		if id := strings.TrimSpace(game.PlatformGameId); isNumericSteamAppID(id) {
 			add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + id + "/library_600x900.jpg")
 			add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + id + "/library_600x900_2x.jpg")
 			add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + id + "/header.jpg")
@@ -228,23 +281,126 @@ func (m *MetadataService) ResolveCoverURLs(ctx context.Context, game domain.Unif
 		}
 	}
 
+	return urls
+}
+
+func (m *MetadataService) ResolveCoverURLs(ctx context.Context, game domain.UnifiedGame, settings domain.AppSettings) []string {
+	var urls []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		u := normalizeHTTPSURL(raw)
+		if u == "" {
+			return
+		}
+		key := strings.ToLower(u)
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			urls = append(urls, u)
+		}
+	}
+
+	// 1. Fast deterministic URLs
+	for _, u := range m.deterministicCoverURLs(game) {
+		add(u)
+	}
+
+	httpClient := m.httpClient()
+
+	// 2. Steam Store appdetails API fallback
+	if game.Platform == domain.PlatformSteam && isNumericSteamAppID(game.PlatformGameId) {
+		for _, u := range steam.FetchStoreCoverURLs(ctx, httpClient, game.PlatformGameId) {
+			add(u)
+		}
+	}
+
 	// 3. Optional user-configured metadata APIs (IGDB, SteamGridDB)
 	if settings.IsIgdbConfigured() && m.IGDB != nil {
 		add(m.IGDB.FindCoverURL(ctx, settings.IgdbClientId, settings.IgdbClientSecret, game.Title))
 	}
 	if settings.IsSteamGridDbConfigured() {
-		add(SearchSteamGridDB(ctx, m.HTTP, settings.SteamGridDbApiKey, game.Title))
+		add(SearchSteamGridDB(ctx, httpClient, settings.SteamGridDbApiKey, game.Title))
 	}
 
-	// 4. Free fallback sources (Steam Store search + Wikipedia) for non-Steam or missing covers
-	if len(urls) == 0 {
-		for _, u := range SearchSteamStoreCovers(ctx, m.HTTP, game.Title) {
-			add(u)
-		}
-		add(SearchWikipediaCover(ctx, m.HTTP, game.Title))
+	// 4. Free fallback sources (Steam Store search + Wikipedia) — always included.
+	for _, u := range SearchSteamStoreCovers(ctx, httpClient, game.Title) {
+		add(u)
 	}
+	add(SearchWikipediaCover(ctx, httpClient, game.Title))
 
 	return urls
+}
+
+func (m *MetadataService) tryDownloadURLs(ctx context.Context, urls []string, tried map[string]struct{}, cachePath string) bool {
+	if m.Downloader == nil {
+		return false
+	}
+	for _, rawURL := range urls {
+		if ctx.Err() != nil {
+			return false
+		}
+		u := normalizeHTTPSURL(rawURL)
+		if u == "" {
+			continue
+		}
+		key := strings.ToLower(u)
+		if _, seen := tried[key]; seen {
+			continue
+		}
+		tried[key] = struct{}{}
+
+		dlCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := m.Downloader.DownloadAndNormalize(dlCtx, u, cachePath)
+		cancel()
+		if err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MetadataService) findSteamLocalCover(appID string) string {
+	if m.FindSteamLocalCover != nil {
+		return m.FindSteamLocalCover(appID)
+	}
+	return steam.FindLocalCachedCoverDefault(appID)
+}
+
+func (m *MetadataService) httpClient() *http.Client {
+	if m.HTTP != nil {
+		return m.HTTP
+	}
+	if m.Downloader != nil && m.Downloader.Client != nil {
+		return m.Downloader.Client
+	}
+	return &http.Client{Timeout: 8 * time.Second}
+}
+
+func normalizeHTTPSURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	lower := strings.ToLower(u)
+	if strings.HasPrefix(lower, "http://") {
+		u = "https://" + u[len("http://"):]
+	} else if !strings.HasPrefix(lower, "https://") {
+		return ""
+	}
+	return u
+}
+
+func isNumericSteamAppID(appID string) bool {
+	id := strings.TrimSpace(appID)
+	if id == "" {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(id)
+	return err == nil && n > 0
 }
 
 func (m *MetadataService) tryIngestLocalCatalogCover(path, cachePath string) bool {

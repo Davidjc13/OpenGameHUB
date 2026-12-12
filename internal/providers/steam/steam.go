@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -191,6 +192,239 @@ func parseAppManifest(acfPath, steamappsDir, steamExe string) (domain.UnifiedGam
 
 func SteamCoverURL(appID string) string {
 	return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + appID + "/library_600x900.jpg"
+}
+
+var storeAppDetailsEndpoint = "https://store.steampowered.com/api/appdetails"
+
+// FindLocalCachedCoverDefault locates a locally cached Steam cover under the
+// detected Steam installation's appcache/librarycache directory.
+func FindLocalCachedCoverDefault(appID string) string {
+	return FindLocalCachedCover(FindSteamDir(), appID)
+}
+
+// FindLocalCachedCover locates a locally cached Steam cover for appID under
+// <steamDir>\appcache\librarycache, supporting both legacy flat files
+// (<appID>_library_600x900.jpg, <appID>_library_600x900_2x.jpg, <appID>_header.jpg)
+// and Steam's newer per-app / hash-subfolder layout (<appID>\...\*library_600x900*.jpg,
+// *library_capsule*.jpg, *header*.jpg).
+func FindLocalCachedCover(steamDir, appID string) string {
+	steamDir = strings.TrimSpace(steamDir)
+	id, ok := normalizeNumericAppID(appID)
+	if steamDir == "" || !ok {
+		return ""
+	}
+
+	cacheDir := filepath.Join(steamDir, "appcache", "librarycache")
+
+	// 1. Legacy flat portrait covers (fastest, zero directory walk).
+	for _, name := range []string{
+		id + "_library_600x900.jpg",
+		id + "_library_600x900_2x.jpg",
+	} {
+		candidate := filepath.Join(cacheDir, name)
+		if isNonEmptyFile(candidate) {
+			return candidate
+		}
+	}
+
+	// 2. Per-app subfolder (<cacheDir>\<appID>\, including hash subfolders).
+	var (
+		bestNestedPortrait string
+		bestPortraitRank   = 999
+		bestNestedHeader   string
+		bestHeaderRank     = 999
+	)
+
+	appSubdir := filepath.Join(cacheDir, id)
+	if st, err := os.Stat(appSubdir); err == nil && st.IsDir() {
+		_ = filepath.WalkDir(appSubdir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			lower := strings.ToLower(d.Name())
+			if !strings.HasSuffix(lower, ".jpg") && !strings.HasSuffix(lower, ".jpeg") {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || info.Size() <= 0 {
+				return nil
+			}
+
+			rank, isPortrait := rankNestedSteamCover(lower)
+			if rank < 0 {
+				return nil
+			}
+			if isPortrait {
+				if rank < bestPortraitRank || (rank == bestPortraitRank && p < bestNestedPortrait) {
+					bestPortraitRank = rank
+					bestNestedPortrait = p
+				}
+			} else {
+				if rank < bestHeaderRank || (rank == bestHeaderRank && p < bestNestedHeader) {
+					bestHeaderRank = rank
+					bestNestedHeader = p
+				}
+			}
+			return nil
+		})
+	}
+
+	if bestNestedPortrait != "" {
+		return bestNestedPortrait
+	}
+
+	// 3. Fallback to flat header cover, then nested header cover.
+	flatHeader := filepath.Join(cacheDir, id+"_header.jpg")
+	if isNonEmptyFile(flatHeader) {
+		return flatHeader
+	}
+	return bestNestedHeader
+}
+
+func rankNestedSteamCover(lower string) (rank int, isPortrait bool) {
+	switch {
+	case lower == "library_600x900.jpg" || lower == "library_600x900_2x.jpg":
+		return 0, true
+	case strings.Contains(lower, "library_600x900"):
+		return 1, true
+	case lower == "library_capsule_2x.jpg":
+		return 2, true
+	case lower == "library_capsule.jpg":
+		return 3, true
+	case strings.Contains(lower, "library_capsule"):
+		return 4, true
+	case lower == "header.jpg" || lower == "header_2x.jpg":
+		return 0, false
+	case strings.Contains(lower, "header"):
+		return 1, false
+	default:
+		return -1, false
+	}
+}
+
+func isNonEmptyFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Size() > 0
+}
+
+func normalizeNumericAppID(appID string) (string, bool) {
+	id := strings.TrimSpace(appID)
+	if id == "" {
+		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(id)
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	return id, true
+}
+
+// FetchStoreCoverURLs queries Steam's appdetails API for cover artwork URLs
+// (header_image, background_raw, capsule_image), normalized to HTTPS without
+// query parameters (matching C# SteamStoreClient.GetCoverUrlsAsync).
+func FetchStoreCoverURLs(ctx context.Context, client *http.Client, appID string) []string {
+	id, ok := normalizeNumericAppID(appID)
+	if !ok {
+		return nil
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+
+	endpoint := fmt.Sprintf("%s?appids=%s&l=english&filters=basic", storeAppDetailsEndpoint, id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "OpenGameHUB/1.0")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil
+	}
+	return ParseStoreCoverURLs(body, id)
+}
+
+// ParseStoreCoverURLs extracts normalized HTTPS cover URLs from a Steam store
+// appdetails JSON response body for the specified appID.
+func ParseStoreCoverURLs(body []byte, appID string) []string {
+	id, ok := normalizeNumericAppID(appID)
+	if !ok || len(body) == 0 {
+		return nil
+	}
+
+	var payload map[string]struct {
+		Success bool            `json:"success"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil
+	}
+	entry, ok := payload[id]
+	if !ok || !entry.Success || len(entry.Data) == 0 {
+		return nil
+	}
+
+	var data struct {
+		HeaderImage   string `json:"header_image"`
+		BackgroundRaw string `json:"background_raw"`
+		CapsuleImage  string `json:"capsule_image"`
+	}
+	if err := json.Unmarshal(entry.Data, &data); err != nil {
+		return nil
+	}
+
+	var urls []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		normalized := normalizeStoreAssetURL(raw)
+		if normalized == "" {
+			return
+		}
+		key := strings.ToLower(normalized)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		urls = append(urls, normalized)
+	}
+
+	add(data.HeaderImage)
+	add(data.BackgroundRaw)
+	add(data.CapsuleImage)
+	return urls
+}
+
+func normalizeStoreAssetURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	lower := strings.ToLower(u)
+	if strings.HasPrefix(lower, "http://") {
+		u = "https://" + u[len("http://"):]
+	} else if !strings.HasPrefix(lower, "https://") {
+		return ""
+	}
+	if idx := strings.IndexByte(u, '?'); idx >= 0 {
+		u = u[:idx]
+	}
+	return u
 }
 
 type OwnedGame struct {
