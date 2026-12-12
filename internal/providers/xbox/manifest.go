@@ -13,6 +13,7 @@ import (
 )
 
 type ManifestInfo struct {
+	IdentityName  string
 	DisplayName   string
 	Categories    []string
 	ApplicationID string
@@ -21,6 +22,9 @@ type ManifestInfo struct {
 }
 
 type appxPackageXML struct {
+	Identity struct {
+		Name string `xml:"Name,attr"`
+	} `xml:"Identity"`
 	Properties struct {
 		DisplayName string   `xml:"DisplayName"`
 		Logo        string   `xml:"Logo"`
@@ -66,7 +70,8 @@ func ReadManifest(manifestPath string) (ManifestInfo, error) {
 
 	manifestDir := filepath.Dir(manifestPath)
 	info := ManifestInfo{
-		DisplayName: strings.TrimSpace(pkg.Properties.DisplayName),
+		IdentityName: strings.TrimSpace(pkg.Identity.Name),
+		DisplayName:  strings.TrimSpace(pkg.Properties.DisplayName),
 	}
 	for _, c := range pkg.Properties.Categories {
 		if trimmed := strings.TrimSpace(c); trimmed != "" {

@@ -146,6 +146,7 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 	scanned = append(scanned, epic.ScanInstalledManifests()...)
 	scanned = append(scanned, ea.ScanInstalled()...)
 	scanned = append(scanned, battlenet.ScanInstalledFromRegistry()...)
+	scanned = append(scanned, xbox.ScanInstalled()...)
 
 	gogDB := gog.DefaultDatabasePath()
 	gogClient := gog.FindGalaxyClientExecutable()
