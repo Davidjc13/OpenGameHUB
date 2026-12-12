@@ -56,3 +56,32 @@ func TestConsoleModeEnterNavigateAndExit(t *testing.T) {
 		t.Fatal("expected Console Mode to exit on InputBack")
 	}
 }
+
+func TestConsoleCarouselSymmetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		vpW     float64
+		compact bool
+		padH    float64
+	}{
+		{"720p-compact", 1280, true, 28},
+		{"1080p-normal", 1920, false, 48},
+		{"1440p-normal", 2560, false, 48},
+	} {
+		usableW := tc.vpW - 2*tc.padH
+		slots := consoleCarouselSlotsForWidth(usableW, tc.compact)
+		if slots < 3 || slots%2 == 0 {
+			t.Fatalf("%s: expected odd slots >= 3, got %d", tc.name, slots)
+		}
+		tileW, selW, gap := 168, 214, 18
+		if tc.compact {
+			tileW, selW, gap = 140, 178, 14
+		}
+		rowW := selW + (slots-1)*tileW + (slots-1)*gap
+		leftPad := consoleCarouselLeftPad(int(usableW), rowW)
+		rightPad := int(usableW) - rowW - leftPad
+		if diff := leftPad - rightPad; diff < -1 || diff > 1 {
+			t.Fatalf("%s: asymmetric carousel margins left=%d right=%d (usable=%d row=%d)", tc.name, leftPad, rightPad, int(usableW), rowW)
+		}
+	}
+}

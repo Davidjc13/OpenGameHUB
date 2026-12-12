@@ -677,7 +677,17 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 	vpW := float64(gtx.Constraints.Max.X) / pxPerDp
 	vpH := float64(gtx.Constraints.Max.Y) / pxPerDp
 	compact := (vpH / 1080.0) < 0.88
-	slots := consoleCarouselSlotsForWidth(vpW-96, compact)
+	padH := unit.Dp(48)
+	padTop := unit.Dp(32)
+	padBot := unit.Dp(28)
+	gapSection := unit.Dp(18)
+	if compact {
+		padH = unit.Dp(28)
+		padTop = unit.Dp(18)
+		padBot = unit.Dp(18)
+		gapSection = unit.Dp(12)
+	}
+	slots := consoleCarouselSlotsForWidth(vpW-float64(padH)*2, compact)
 
 	a.mu.Lock()
 	a.console.visibleCarouselSlot = slots
@@ -717,17 +727,6 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 		{Offset: 0.78, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xEE}},
 		{Offset: 1.00, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xF7}},
 	})
-
-	padH := unit.Dp(48)
-	padTop := unit.Dp(32)
-	padBot := unit.Dp(28)
-	gapSection := unit.Dp(18)
-	if compact {
-		padH = unit.Dp(28)
-		padTop = unit.Dp(18)
-		padBot = unit.Dp(18)
-		gapSection = unit.Dp(12)
-	}
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -813,17 +812,110 @@ func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationStat
 		searchCol = DarkPalette.Text
 	}
 
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.H5(a.theme, "OpenGameHUB")
-			lbl.Color = DarkPalette.Text
-			lbl.Font.Weight = font.Bold
-			lbl.TextSize = unit.Sp(22)
-			if compact {
-				lbl.TextSize = unit.Sp(19)
+	renderBrand := func(gtx layout.Context) layout.Dimensions {
+		lbl := material.H5(a.theme, "OpenGameHUB")
+		lbl.Color = DarkPalette.Text
+		lbl.Font.Weight = font.Bold
+		lbl.TextSize = unit.Sp(22)
+		if compact {
+			lbl.TextSize = unit.Sp(19)
+		}
+		return lbl.Layout(gtx)
+	}
+	renderSearch := func(gtx layout.Context, maxW int) layout.Dimensions {
+		if maxW < 0 {
+			maxW = 0
+		}
+		hPx := gtx.Dp(searchH)
+		r := clampConsoleRadius(hPx/2, maxW, hPx)
+		return a.console.btnSearch.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			rr := clip.RRect{Rect: image.Rect(0, 0, maxW, hPx), NW: r, NE: r, SW: r, SE: r}
+			bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
+			if a.console.btnSearch.Hovered() {
+				bg = color.NRGBA{R: 0x26, G: 0x2D, B: 0x3E, A: 0xEE}
 			}
-			return lbl.Layout(gtx)
-		}),
+			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+			borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x30}
+			borderW := float32(gtx.Dp(1))
+			if nav.Menu == console.RegionSearch {
+				borderCol = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+				borderW = float32(gtx.Dp(2))
+			}
+			paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+
+			// Record content with Min = 0 so icon + text vertically center cleanly inside hPx.
+			innerGtx := gtx
+			innerGtx.Constraints = layout.Constraints{Max: image.Pt(maxW, hPx)}
+			macro := op.Record(gtx.Ops)
+			innerDims := layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return DrawIcon(gtx, IconSearch, unit.Dp(16), DarkPalette.Muted)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body1(a.theme, searchText)
+						lbl.Color = searchCol
+						lbl.TextSize = unit.Sp(14)
+						lbl.MaxLines = 1
+						return lbl.Layout(gtx)
+					}),
+				)
+			})
+			call := macro.Stop()
+			offY := (hPx - innerDims.Size.Y) / 2
+			if offY < 0 {
+				offY = 0
+			}
+			st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			st.Pop()
+			return layout.Dimensions{Size: image.Pt(maxW, hPx)}
+		})
+	}
+	renderExit := func(gtx layout.Context) layout.Dimensions {
+		return a.consoleRoundPill(gtx, &a.console.btnExit, i18n.T("ExitConsoleMode"), nav.Menu == console.RegionExit, false, unit.Dp(24), unit.Dp(40))
+	}
+
+	// On normal/wide viewports, anchor Search to the true geometric center of the screen so it
+	// aligns with the centered carousel rather than shifting right due to the wider brand text.
+	availW := gtx.Constraints.Max.X
+	barH := gtx.Dp(searchH)
+	if barH < gtx.Dp(40) {
+		barH = gtx.Dp(40)
+	}
+	sideReserve := gtx.Dp(200)
+	if availW >= gtx.Dp(320)+2*sideReserve {
+		searchW := gtx.Dp(560)
+		if maxCentered := availW - 2*sideReserve; searchW > maxCentered {
+			searchW = maxCentered
+		}
+		barGtx := gtx
+		barGtx.Constraints = layout.Exact(image.Pt(availW, barH))
+		return layout.Stack{}.Layout(barGtx,
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min = image.Point{}
+					return renderBrand(gtx)
+				})
+			}),
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min = image.Point{}
+					return renderSearch(gtx, searchW)
+				})
+			}),
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min = image.Point{}
+					return renderExit(gtx)
+				})
+			}),
+		)
+	}
+
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(renderBrand),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -831,61 +923,11 @@ func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationStat
 				if gtx.Constraints.Max.X < maxW {
 					maxW = gtx.Constraints.Max.X
 				}
-				if maxW < 0 {
-					maxW = 0
-				}
-				hPx := gtx.Dp(searchH)
-				r := clampConsoleRadius(hPx/2, maxW, hPx)
-				return a.console.btnSearch.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					rr := clip.RRect{Rect: image.Rect(0, 0, maxW, hPx), NW: r, NE: r, SW: r, SE: r}
-					bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
-					if a.console.btnSearch.Hovered() {
-						bg = color.NRGBA{R: 0x26, G: 0x2D, B: 0x3E, A: 0xEE}
-					}
-					paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
-					borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x30}
-					borderW := float32(gtx.Dp(1))
-					if nav.Menu == console.RegionSearch {
-						borderCol = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
-						borderW = float32(gtx.Dp(2))
-					}
-					paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
-
-					// Record content with Min = 0 so icon + text vertically center cleanly inside hPx.
-					innerGtx := gtx
-					innerGtx.Constraints = layout.Constraints{Max: image.Pt(maxW, hPx)}
-					macro := op.Record(gtx.Ops)
-					innerDims := layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return DrawIcon(gtx, IconSearch, unit.Dp(16), DarkPalette.Muted)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Body1(a.theme, searchText)
-								lbl.Color = searchCol
-								lbl.TextSize = unit.Sp(14)
-								lbl.MaxLines = 1
-								return lbl.Layout(gtx)
-							}),
-						)
-					})
-					call := macro.Stop()
-					offY := (hPx - innerDims.Size.Y) / 2
-					if offY < 0 {
-						offY = 0
-					}
-					st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
-					call.Add(gtx.Ops)
-					st.Pop()
-					return layout.Dimensions{Size: image.Pt(maxW, hPx)}
-				})
+				return renderSearch(gtx, maxW)
 			})
 		}),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.consoleRoundPill(gtx, &a.console.btnExit, i18n.T("ExitConsoleMode"), nav.Menu == console.RegionExit, false, unit.Dp(24), unit.Dp(40))
-		}),
+		layout.Rigid(renderExit),
 	)
 }
 
@@ -1209,7 +1251,34 @@ func (a *App) layoutConsoleCarousel(gtx layout.Context, w *app.Window, nav conso
 		}))
 	}
 
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(gtx, cards...)
+	// Center the carousel row horizontally so left and right outer margins are strictly symmetric.
+	availW := gtx.Constraints.Max.X
+	rowGtx := gtx
+	rowGtx.Constraints.Min = image.Point{}
+	macro := op.Record(gtx.Ops)
+	rowDims := layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(rowGtx, cards...)
+	call := macro.Stop()
+
+	leftPad := consoleCarouselLeftPad(availW, rowDims.Size.X)
+	if leftPad > 0 {
+		st := op.Offset(image.Pt(leftPad, 0)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		st.Pop()
+	} else {
+		call.Add(gtx.Ops)
+	}
+	outW := availW
+	if rowDims.Size.X > outW {
+		outW = rowDims.Size.X
+	}
+	return layout.Dimensions{Size: image.Pt(outW, rowDims.Size.Y)}
+}
+
+func consoleCarouselLeftPad(availW, rowW int) int {
+	if availW <= rowW {
+		return 0
+	}
+	return (availW - rowW) / 2
 }
 
 func (a *App) layoutConsoleHintsBar(gtx layout.Context, usingGamepad, kbOpen bool) layout.Dimensions {
