@@ -58,13 +58,21 @@
   - **5B (`internal/providers/epic/cloud.go`)**: Direct `epicgames.com/id/login` OAuth2 (`authorization_code` + automatic `refresh_token` + session revocation on logout), `/launcher/api/public/assets/Windows?label=Live`, batched `/catalog/api/shared/namespace/{ns}/bulk/items` (concurrency 4, DLC/UE filtering, cover `keyImages` priority, stable `epic:legendary:<appName>` IDs).
   - **5C (`library.Service`, `settings_view.go`, `OghAuthHost`)**: Wired native `EpicCloud`, removed `legendary.gl` from OAuth allowlists, and deleted `internal/providers/epic/legendary.go`.
   - **5D**: Stopped bundling `tools/legendary.exe` in `publish-go.ps1` and verified all 15 Go test packages, C# build, and live benchmarks.
+- **Phase 6 (Completed — Avalonia 1:1 Visual Parity & Responsive Dynamic UI)**: Recreated the exact Avalonia Dark/Light visual design system, responsive breakpoints, cards, floating drawer, Console Mode, and Settings/Modals in pure Go + Gio with zero extra runtime dependencies:
+  - **6A (`theme.go`, `metrics.go`, `icons.go`, `components.go`)**: Exact 1:1 Avalonia Dark/Light color tokens (`Styles/Tokens.axaml`), exact `PlatformColor` / `PlatformPlaceholderColor`, pure-vector 24×24 Gio icons (`DrawIcon`, `DrawArcRing`, zero system fonts/PNGs), Avalonia button/rail/badge/dropdown/checkbox/progress/gradient primitives, and 1:1 `CalculateGridMetrics` + `ListPageSizeFromHeight` + `ResolveLayoutTier` (`Compact < 820dp`, `Medium 820–1039dp`, `Wide >= 1040dp`).
+  - **6B (`app.go`, `detail_drawer.go`)**: Exact 4-row `MainWindow` header/banner/progress/split layout, responsive sidebar (`228dp` / `196dp` / collapsible drawer on Compact), floating `Sort` dropdown menu, floating `CardSizePopover` slider (`160–320dp`), dynamic viewport-based pagination (`Previous | Page X of Y · showing N of M games | Next`), and right-aligned floating `DetailDrawer` (`340dp`, soft left shadow, `200×300` cover, collections checkboxes, quiet actions).
+  - **6C (`cards_view.go`)**: Full-bleed poster `GameGridCard` (`Radius 14`, `OverlayDim`, top-left gold star pill, bottom gradient scrim with colored platform + alternate badges & 2-line white title, hover/selected centered `Play`/`Install` + top-right `Heart`/`Settings`, double-click to launch), `CenteredWrapPanel` centering + vertical clipping, and `GameListCard` (`72×108` cover, badges, `Ghost Play` + icons).
+  - **6D (`console_view.go`)**: Low-RAM `96×144` blurred-feel cinema Hero Backdrop + 4-stop vertical scrim, automatic `console-compact` scaling, Hero typography & giant `Play` pill, wrapping category chips, dynamic-slot carousel (selected tile growing upward with `3dp` white border), live Gamepad/Keyboard hints bar, bottom-left `MediaDock` with circular hold-X charge ring, 4-column `MediaGuide` (`720dp`), `VolumeOSD`, and `OSK` (`MaxWidth 920`).
+  - **6E (`settings_view.go`, `dialogs_view.go`)**: Responsive Avalonia modals (`Radius 16`), `section-card` & `dev-panel` containers, Fluent dropdown triggers, rounded checkboxes, and full verification.
+  - **Measured Phase 6 benchmark (`publish/win-x64-go/OpenGameHUB.exe`, `18.7 MB`, 532 real games, `-bench-seconds 5 -bench-console-toggle`)**:
+    - Working Set: **4.2 MB**, Go Heap: **12.5 MB**, **7** goroutines, **8** resident covers.
 
 ## Summary: C# (.NET 8 / Avalonia) vs Pure Go (Gio)
 
-| Metric (Real 530+ game library) | C# (.NET 8 + Avalonia) | Go Rewrite (Phases 0–5 Complete) |
+| Metric (Real 530+ game library) | C# (.NET 8 + Avalonia) | Go Rewrite (Phases 0–6 Complete) |
 |---|---|---|
 | Headless 9-provider full scan | 20.2 s · 305.4 MB WS · 59.2 MB heap | **5.7 s** · **5.5 MB WS** · **1.2 MB heap** |
-| Desktop UI idle Working Set | 170–280 MB | **3.3–9.1 MB** (11–12 MB Go heap) |
-| Console Mode Working Set | ~220+ MB | **3.2 MB** (10.2 MB Go heap) |
+| Desktop UI idle Working Set | 170–280 MB | **3.3–4.2 MB** (11–12.5 MB Go heap) |
+| Console Mode Working Set | ~220+ MB | **3.2–4.2 MB** (10–12.5 MB Go heap) |
 | External runtime dependencies during scan | .NET 8 + GameLib.NET + GameFinder + `legendary.exe` | **None (100% pure Go)** |
-| Main executable size | Self-contained multi-DLL (~150+ MB) | **18.4 MB** single `OpenGameHUB.exe` |
+| Main executable size | Self-contained multi-DLL (~150+ MB) | **18.7 MB** single `OpenGameHUB.exe` |

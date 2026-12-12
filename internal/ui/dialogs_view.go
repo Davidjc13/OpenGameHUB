@@ -166,7 +166,7 @@ func (a *App) layoutActiveModal(gtx layout.Context, _ *app.Window, kind modalKin
 	case modalNewCollection:
 		return a.layoutCollectionNameModal(gtx, i18n.T("NewCollection"))
 	case modalRenameCollection:
-		return a.layoutCollectionNameModal(gtx, i18n.T("Rename"))
+		return a.layoutCollectionNameModal(gtx, i18n.T("RenameCollection"))
 	case modalAddCustomGame:
 		return a.layoutAddCustomGameModal(gtx)
 	case modalStoreChoice:
@@ -179,8 +179,10 @@ func (a *App) layoutActiveModal(gtx layout.Context, _ *app.Window, kind modalKin
 }
 
 func (a *App) layoutCollectionNameModal(gtx layout.Context, title string) layout.Dimensions {
-	return a.layoutModalFrame(gtx, 420, 200, title, func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 420, 210, title, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(a.mutedCaption(i18n.T("CollectionNamePrompt"))),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.modalTextField(gtx, &a.colNameEditor, i18n.T("CollectionNamePlaceholder"))
 			}),
@@ -188,14 +190,11 @@ func (a *App) layoutCollectionNameModal(gtx layout.Context, title string) layout
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+						return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						btn := material.Button(a.theme, &a.btnModalConfirm, i18n.T("Save"))
-						btn.Background = a.pal.Accent
-						btn.Color = DarkPalette.Text
-						return btn.Layout(gtx)
+						return a.avaloniaPrimaryBtn(gtx, &a.btnModalConfirm, i18n.T("Save"))
 					}),
 				)
 			}),
@@ -209,36 +208,37 @@ func (a *App) layoutAddCustomGameModal(gtx layout.Context) layout.Dimensions {
 	status := a.settingsStatus
 	a.mu.Unlock()
 
-	return a.layoutModalFrame(gtx, 540, 520, i18n.T("AddCustomGame"), func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 540, 540, i18n.T("AddCustomGameTitle"), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(a.mutedCaption(i18n.T("AddCustomGamePrompt"))),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.modalTextField(gtx, &a.customTitleEd, "Game Title")
+				return a.modalTextField(gtx, &a.customTitleEd, i18n.T("CustomGameTitlePlaceholder"))
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return a.modalTextField(gtx, &a.customExeEd, `C:\Path\To\Game.exe`)
+						return a.modalTextField(gtx, &a.customExeEd, i18n.T("CustomGameExecutablePlaceholder"))
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.settingActionBtn(gtx, &a.btnBrowseExe, "Browse...")
+						return a.avaloniaSecondaryBtn(gtx, &a.btnBrowseExe, i18n.T("BrowseExecutable"))
 					}),
 				)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Caption(a.theme, fmt.Sprintf("Installed Windows programs (%d):", len(progs)))
+				lbl := material.Caption(a.theme, fmt.Sprintf("Installed Windows programs (%d)", len(progs)))
 				lbl.Color = a.pal.Muted
-				return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+				lbl.TextSize = ScaledSp(12, a.fontScale)
+				return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return material.List(a.theme, &a.dialogList).Layout(gtx, len(progs), func(gtx layout.Context, i int) layout.Dimensions {
 					if i >= len(a.progPickBtns) {
 						return layout.Dimensions{}
 					}
-					return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return a.settingActionBtn(gtx, &a.progPickBtns[i], progs[i].DisplayName)
-					})
+					return a.avaloniaRailItem(gtx, &a.progPickBtns[i], progs[i].DisplayName, false)
 				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -247,20 +247,18 @@ func (a *App) layoutAddCustomGameModal(gtx layout.Context) layout.Dimensions {
 				}
 				lbl := material.Caption(a.theme, status)
 				lbl.Color = a.pal.Danger
+				lbl.TextSize = ScaledSp(12, a.fontScale)
 				return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+							return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							btn := material.Button(a.theme, &a.btnModalConfirm, i18n.T("AddCustomGameShort"))
-							btn.Background = a.pal.Accent
-							btn.Color = DarkPalette.Text
-							return btn.Layout(gtx)
+							return a.avaloniaPrimaryBtn(gtx, &a.btnModalConfirm, i18n.T("AddCustomGameShort"))
 						}),
 					)
 				})
@@ -274,7 +272,7 @@ func (a *App) layoutStoreChoiceModal(gtx layout.Context) layout.Dimensions {
 	choices := append([]domain.UnifiedGame(nil), a.storeChoiceGames...)
 	a.mu.Unlock()
 
-	return a.layoutModalFrame(gtx, 440, 340, "Choose Store", func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 440, 340, i18n.T("ChooseInstallStoreTitle"), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return material.List(a.theme, &a.dialogList).Layout(gtx, len(choices), func(gtx layout.Context, i int) layout.Dimensions {
@@ -282,19 +280,19 @@ func (a *App) layoutStoreChoiceModal(gtx layout.Context) layout.Dimensions {
 						return layout.Dimensions{}
 					}
 					c := choices[i]
-					st := "Cloud / Install"
+					st := i18n.T("Install")
 					if c.IsInstalled {
-						st = "Installed / Play"
+						st = i18n.T("Play")
 					}
 					return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return a.settingActionBtn(gtx, &a.storeChoiceBtns[i], fmt.Sprintf("%s  ·  %s", c.Platform.Label(), st))
+						return a.avaloniaSecondaryBtn(gtx, &a.storeChoiceBtns[i], fmt.Sprintf("%s  ·  %s", c.Platform.Label(), st))
 					})
 				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+						return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
 					}),
 				)
 			}),
@@ -307,26 +305,28 @@ func (a *App) layoutSteamSetupModal(gtx layout.Context) layout.Dimensions {
 	status := a.settingsStatus
 	a.mu.Unlock()
 
-	return a.layoutModalFrame(gtx, 500, 360, i18n.T("SteamWebApi"), func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 520, 400, i18n.T("SteamSetupTitle"), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(a.mutedCaption(i18n.T("SteamSetupDescription"))),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.settingActionBtn(gtx, &a.btnDetectSteamLocal, "Detect local Steam")
+						return a.avaloniaSecondaryBtn(gtx, &a.btnDetectSteamLocal, i18n.T("SteamSetupDetectAccount"))
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.settingActionBtn(gtx, &a.btnSteamBrowserAuth, "Sign in with Browser")
+						return a.avaloniaSecondaryBtn(gtx, &a.btnSteamBrowserAuth, i18n.T("SteamSetupSignInWithBrowser"))
 					}),
 				)
 			}),
-			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.modalTextField(gtx, &a.steamIDEd, "SteamID64 (e.g. 76561198...)")
+				return a.modalTextField(gtx, &a.steamIDEd, i18n.T("SteamIdPlaceholder"))
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.modalTextField(gtx, &a.steamKeyEd, "Steam Web API Key")
+				return a.modalTextField(gtx, &a.steamKeyEd, i18n.T("SteamApiKeyPlaceholder"))
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				if status == "" {
@@ -334,20 +334,18 @@ func (a *App) layoutSteamSetupModal(gtx layout.Context) layout.Dimensions {
 				}
 				lbl := material.Caption(a.theme, status)
 				lbl.Color = a.pal.Success
+				lbl.TextSize = ScaledSp(12, a.fontScale)
 				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+						return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						btn := material.Button(a.theme, &a.btnTestSaveSteam, "Test & Save")
-						btn.Background = a.pal.Accent
-						btn.Color = DarkPalette.Text
-						return btn.Layout(gtx)
+						return a.avaloniaPrimaryBtn(gtx, &a.btnTestSaveSteam, i18n.T("SteamSetupTestAndSave"))
 					}),
 				)
 			}),

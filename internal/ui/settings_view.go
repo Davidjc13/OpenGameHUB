@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
 	"os"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"gioui.org/app"
 	"gioui.org/font"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
@@ -271,29 +273,35 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 	}
 	a.mu.Unlock()
 
-	return a.layoutModalFrame(gtx, 560, 660, i18n.T("SettingsTitle"), func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 560, 720, i18n.T("SettingsTitle"), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Caption(a.theme, i18n.T("SettingsDescription"))
+				lbl.Color = a.pal.Muted
+				lbl.TextSize = ScaledSp(12, a.fontScale)
+				return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, lbl.Layout)
+			}),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return material.List(a.theme, &a.settingsList).Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
 					var sections []layout.FlexChild
 
 					sections = append(sections,
 						a.settingsSection(i18n.T("Language"), func(gtx layout.Context) layout.Dimensions {
-							langName := "English"
+							langName := i18n.T("LanguageEnglish")
 							if i18n.ResolveLanguage(draft.Language) == "es" {
-								langName = "Español"
+								langName = i18n.T("LanguageSpanish")
 							}
-							return a.settingActionBtn(gtx, &a.btnSetLang, i18n.T("Language")+": "+langName)
+							return a.avaloniaDropdownTrigger(gtx, &a.btnSetLang, langName)
 						}),
 
 						a.settingsSection(i18n.T("SteamWebApi"), func(gtx layout.Context) layout.Dimensions {
-							st := "Not configured"
+							st := i18n.T("SteamNotConfigured")
 							if draft.IsSteamApiConfigured() {
-								st = "Connected (" + draft.SteamId + ")"
+								st = i18n.T("SteamConfiguredStatus", draft.SteamId)
 							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(a.mutedCaption(st)),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -312,16 +320,17 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 						}),
 
 						a.settingsSection(i18n.T("EpicLibrarySection"), func(gtx layout.Context) layout.Dimensions {
-							st := "Not connected"
+							st := i18n.T("EpicNotConnectedStatus")
 							if epicAuth || draft.HasEpicAuth() {
-								st = "Connected"
 								if epicName != "" {
-									st += " (" + epicName + ")"
+									st = i18n.T("EpicConnectedStatusNamed", epicName)
+								} else {
+									st = i18n.T("EpicConnectedStatus")
 								}
 							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(a.mutedCaption(st)),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -340,16 +349,17 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 						}),
 
 						a.settingsSection(i18n.T("XboxLibrarySection"), func(gtx layout.Context) layout.Dimensions {
-							st := "Not connected"
+							st := i18n.T("XboxNotConnectedStatus")
 							if xboxAuth {
-								st = "Connected"
 								if draft.XboxGamertag != "" {
-									st += " (" + draft.XboxGamertag + ")"
+									st = i18n.T("XboxConnectedStatusNamed", draft.XboxGamertag)
+								} else {
+									st = i18n.T("XboxConnectedStatus")
 								}
 							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(a.mutedCaption(st)),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -369,26 +379,31 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 
 						a.settingsSection(i18n.T("DisplaySection"), func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(a.mutedCaption(i18n.T("ThemeModeSection"))),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingActionBtn(gtx, &a.btnSetTheme, i18n.T("ThemeModeSection")+": "+themeModeLabel(draft.ThemeMode))
+									return a.avaloniaDropdownTrigger(gtx, &a.btnSetTheme, themeModeLabel(draft.ThemeMode))
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+								layout.Rigid(a.mutedCaption(i18n.T("CoverQualitySection"))),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingActionBtn(gtx, &a.btnSetCoverQ, i18n.T("CoverQualitySection")+": "+coverQualityLabel(draft.CoverQualityMode))
+									return a.avaloniaDropdownTrigger(gtx, &a.btnSetCoverQ, coverQualityLabel(draft.CoverQualityMode))
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+								layout.Rigid(a.mutedCaption(i18n.T("UiFontScaleSection"))),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingActionBtn(gtx, &a.btnSetFontScale, i18n.T("UiFontScaleSection")+": "+fontScaleLabel(draft.UiFontScale))
+									return a.avaloniaDropdownTrigger(gtx, &a.btnSetFontScale, fontScaleLabel(draft.UiFontScale))
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingActionBtn(gtx, &a.btnSetStartupRef, boolCheck(draft.RefreshLibraryOnStartup)+" "+i18n.T("RefreshLibraryOnStartup"))
+									return a.avaloniaCheckRow(gtx, &a.btnSetStartupRef, i18n.T("RefreshLibraryOnStartup"), draft.RefreshLibraryOnStartup)
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingActionBtn(gtx, &a.btnSetPageSlide, boolCheck(draft.PageSlideEnabled)+" "+i18n.T("PageSlideEnabled"))
+									return a.avaloniaCheckRow(gtx, &a.btnSetPageSlide, i18n.T("PageSlideEnabled"), draft.PageSlideEnabled)
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return a.modalTextField(gtx, &a.discordAppIDEd, i18n.T("DiscordApplicationIdPlaceholder"))
 								}),
@@ -397,14 +412,16 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 
 						a.settingsSection(i18n.T("CoverArtSection"), func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(a.mutedCaption(i18n.T("CoverArtHelp"))),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return a.modalTextField(gtx, &a.igdbIDEd, i18n.T("IgdbClientIdOptional"))
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return a.modalTextField(gtx, &a.igdbSecretEd, i18n.T("IgdbClientSecretOptional"))
 								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return a.modalTextField(gtx, &a.sgdbKeyEd, i18n.T("SteamGridDbApiKeyOptional"))
 								}),
@@ -416,13 +433,19 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 						}),
 
 						a.settingsSection(i18n.T("PreferencesTransferSection"), func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(a.mutedCaption(i18n.T("PreferencesTransferHelp"))),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingActionBtn(gtx, &a.btnExportPrefs, i18n.T("ExportPreferences"))
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingGhostBtn(gtx, &a.btnImportPrefs, i18n.T("ImportPreferences"))
+									return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.settingActionBtn(gtx, &a.btnExportPrefs, i18n.T("ExportPreferences"))
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.settingGhostBtn(gtx, &a.btnImportPrefs, i18n.T("ImportPreferences"))
+										}),
+									)
 								}),
 							)
 						}),
@@ -433,18 +456,20 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 					)
 
 					if devUI {
-						sections = append(sections, a.settingsSection(i18n.T("DevModeSection"), func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+						sections = append(sections, a.devSettingsSection(i18n.T("DevModeSection"), func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(a.mutedCaption(i18n.T("DevModeHelp"))),
+								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.settingGhostBtn(gtx, &a.btnDevResetConn, i18n.T("DevResetConnections"))
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									btn := material.Button(a.theme, &a.btnDevClearDB, i18n.T("DevClearLocalDatabase"))
-									btn.Background = a.pal.Danger
-									btn.Color = DarkPalette.Text
-									btn.TextSize = ScaledSp(12, a.fontScale)
-									return btn.Layout(gtx)
+									return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.settingGhostBtn(gtx, &a.btnDevResetConn, i18n.T("DevResetConnections"))
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.avaloniaStyledBtn(gtx, &a.btnDevClearDB, i18n.T("DevClearLocalDatabase"), a.pal.Danger, color.NRGBA{}, DarkPalette.TextOnCover, font.SemiBold, layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}, unit.Dp(RadiusButton), false)
+										}),
+									)
 								}),
 							)
 						}))
@@ -454,6 +479,7 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 						sections = append(sections, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Caption(a.theme, status)
 							lbl.Color = a.pal.Success
+							lbl.TextSize = ScaledSp(12, a.fontScale)
 							return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
 						}))
 					}
@@ -462,18 +488,14 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.settingGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+							return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							btn := material.Button(a.theme, &a.btnModalConfirm, i18n.T("Save"))
-							btn.Background = a.pal.Accent
-							btn.Color = DarkPalette.Text
-							btn.TextSize = ScaledSp(13, a.fontScale)
-							return btn.Layout(gtx)
+							return a.avaloniaPrimaryBtn(gtx, &a.btnModalConfirm, i18n.T("Save"))
 						}),
 					)
 				})
@@ -483,63 +505,94 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 }
 
 func (a *App) settingsSection(title string, body layout.Widget) layout.FlexChild {
+	return a.styledSettingsSection(title, a.pal.Surface, a.pal.Border, body)
+}
+
+func (a *App) devSettingsSection(title string, body layout.Widget) layout.FlexChild {
+	return a.styledSettingsSection(title, a.pal.BgDevPanel, a.pal.BorderDev, body)
+}
+
+func (a *App) styledSettingsSection(title string, bg, border color.NRGBA, body layout.Widget) layout.FlexChild {
 	return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return widget.Border{Color: a.pal.Border, Width: unit.Dp(1), CornerRadius: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Body2(a.theme, title)
-							lbl.Color = a.pal.Text
-							lbl.Font.Weight = font.Bold
-							lbl.TextSize = ScaledSp(13, a.fontScale)
-							return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
-						}),
-						layout.Rigid(body),
-					)
-				})
+		return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(14), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body2(a.theme, title)
+						lbl.Color = a.pal.Text
+						lbl.Font.Weight = font.SemiBold
+						lbl.TextSize = ScaledSp(14, a.fontScale)
+						return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+					}),
+					layout.Rigid(body),
+				)
 			})
+			call := macro.Stop()
+			if gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
+				dims.Size.X = gtx.Constraints.Max.X
+			}
+			r := gtx.Dp(RadiusPanel)
+			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+			call.Add(gtx.Ops)
+			return dims
 		})
 	})
 }
 
 func (a *App) settingActionBtn(gtx layout.Context, click *widget.Clickable, label string) layout.Dimensions {
-	btn := material.Button(a.theme, click, label)
-	btn.Background = a.pal.SurfaceAlt
-	btn.Color = a.pal.Text
-	btn.TextSize = ScaledSp(12, a.fontScale)
-	btn.Inset = layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(10), Right: unit.Dp(10)}
-	return btn.Layout(gtx)
+	return a.avaloniaSecondaryBtn(gtx, click, label)
 }
 
 func (a *App) settingGhostBtn(gtx layout.Context, click *widget.Clickable, label string) layout.Dimensions {
-	btn := material.Button(a.theme, click, label)
-	btn.Background = a.pal.Bg
-	btn.Color = a.pal.Muted
-	btn.TextSize = ScaledSp(12, a.fontScale)
-	btn.Inset = layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(10), Right: unit.Dp(10)}
-	return btn.Layout(gtx)
+	return a.avaloniaGhostBtn(gtx, click, label)
 }
 
 func (a *App) mutedCaption(text string) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		lbl := material.Caption(a.theme, text)
 		lbl.Color = a.pal.Muted
-		lbl.TextSize = ScaledSp(11, a.fontScale)
+		lbl.TextSize = ScaledSp(12, a.fontScale)
 		return lbl.Layout(gtx)
 	}
 }
 
 func (a *App) modalTextField(gtx layout.Context, ed *widget.Editor, hint string) layout.Dimensions {
-	return widget.Border{Color: a.pal.Border, Width: unit.Dp(1), CornerRadius: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			e := material.Editor(a.theme, ed, hint)
-			e.Color = a.pal.Text
-			e.HintColor = a.pal.Muted
-			e.TextSize = ScaledSp(12, a.fontScale)
-			return e.Layout(gtx)
-		})
+	borderCol := a.pal.Border
+	if gtx.Focused(ed) {
+		borderCol = a.pal.Accent
+	}
+	macro := op.Record(gtx.Ops)
+	dims := layout.Inset{Top: unit.Dp(9), Bottom: unit.Dp(9), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		e := material.Editor(a.theme, ed, hint)
+		e.Color = a.pal.Text
+		e.HintColor = a.pal.Muted
+		e.TextSize = ScaledSp(13, a.fontScale)
+		return e.Layout(gtx)
 	})
+	call := macro.Stop()
+	origH := dims.Size.Y
+	minH := gtx.Dp(38)
+	if dims.Size.Y < minH {
+		dims.Size.Y = minH
+	}
+	if gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
+		dims.Size.X = gtx.Constraints.Max.X
+	}
+	r := gtx.Dp(RadiusInput)
+	rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+	paint.FillShape(gtx.Ops, a.pal.SurfaceAlt, rr.Op(gtx.Ops))
+	paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+	if offY := (dims.Size.Y - origH) / 2; offY > 0 {
+		st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		st.Pop()
+	} else {
+		call.Add(gtx.Ops)
+	}
+	return dims
 }
 
 func (a *App) layoutModalFrame(gtx layout.Context, maxW, maxH unit.Dp, title string, content layout.Widget) layout.Dimensions {
@@ -547,31 +600,36 @@ func (a *App) layoutModalFrame(gtx layout.Context, maxW, maxH unit.Dp, title str
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		wPx := gtx.Dp(maxW)
 		hPx := gtx.Dp(maxH)
-		if wPx > gtx.Constraints.Max.X-gtx.Dp(32) {
-			wPx = gtx.Constraints.Max.X - gtx.Dp(32)
+		if maxAvailW := gtx.Constraints.Max.X - gtx.Dp(32); wPx > maxAvailW {
+			wPx = maxAvailW
 		}
-		if hPx > gtx.Constraints.Max.Y-gtx.Dp(32) {
-			hPx = gtx.Constraints.Max.Y - gtx.Dp(32)
+		if maxAvailH := gtx.Constraints.Max.Y - gtx.Dp(32); hPx > maxAvailH {
+			hPx = maxAvailH
+		}
+		if wPx < 240 {
+			wPx = gtx.Constraints.Max.X
+		}
+		if hPx < 160 {
+			hPx = gtx.Constraints.Max.Y
 		}
 		gtx.Constraints = layout.Exact(image.Pt(wPx, hPx))
 
-		paint.FillShape(gtx.Ops, a.pal.Surface, clip.RRect{
-			Rect: image.Rect(0, 0, wPx, hPx), SE: 10, SW: 10, NW: 10, NE: 10,
-		}.Op(gtx.Ops))
+		r := gtx.Dp(RadiusPanelLg)
+		rr := clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
+		paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
 
-		return widget.Border{Color: a.pal.Border, Width: unit.Dp(1), CornerRadius: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.H6(a.theme, title)
-						lbl.Color = a.pal.Text
-						lbl.Font.Weight = font.Bold
-						lbl.TextSize = ScaledSp(17, a.fontScale)
-						return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, lbl.Layout)
-					}),
-					layout.Flexed(1, content),
-				)
-			})
+		return layout.UniformInset(unit.Dp(22)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.H6(a.theme, title)
+					lbl.Color = a.pal.Text
+					lbl.Font.Weight = font.SemiBold
+					lbl.TextSize = ScaledSp(18, a.fontScale)
+					return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, lbl.Layout)
+				}),
+				layout.Flexed(1, content),
+			)
 		})
 	})
 }
@@ -674,45 +732,38 @@ func (a *App) runInteractiveOAuthAsync(w *app.Window, provider string) {
 func themeModeLabel(m domain.ThemeMode) string {
 	switch m {
 	case domain.ThemeLight:
-		return "Light"
+		return i18n.T("ThemeModeLight")
 	case domain.ThemeDark:
-		return "Dark"
+		return i18n.T("ThemeModeDark")
 	default:
-		return "System"
+		return i18n.T("ThemeModeSystem")
 	}
 }
 
 func coverQualityLabel(m domain.CoverQualityMode) string {
 	switch m {
 	case domain.CoverQualityNone:
-		return "None (lowest RAM)"
+		return i18n.T("CoverQualityNone")
 	case domain.CoverQualityHigh:
-		return "High"
+		return i18n.T("CoverQualityHigh")
 	default:
-		return "Low (balanced)"
+		return i18n.T("CoverQualityLow")
 	}
 }
 
 func fontScaleLabel(s domain.UiFontScale) string {
 	switch s {
 	case domain.FontScaleExtraSmall:
-		return "Extra Small"
+		return i18n.T("UiFontScaleExtraSmall")
 	case domain.FontScaleSmall:
-		return "Small"
+		return i18n.T("UiFontScaleSmall")
 	case domain.FontScaleLarge:
-		return "Large"
+		return i18n.T("UiFontScaleLarge")
 	case domain.FontScaleExtraLarge:
-		return "Extra Large"
+		return i18n.T("UiFontScaleExtraLarge")
 	default:
-		return "Normal"
+		return i18n.T("UiFontScaleNormal")
 	}
-}
-
-func boolCheck(b bool) string {
-	if b {
-		return "[x]"
-	}
-	return "[ ]"
 }
 
 // Reference steam package for SteamSetup wizard in dialogs_view.go
