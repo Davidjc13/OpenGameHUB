@@ -47,6 +47,7 @@ func main() {
 	bridgePath := flag.String("bridge", "", "Optional path to ogh-bridge.exe")
 	startConsole := flag.Bool("console", false, "Start directly in fullscreen Console Mode")
 	benchSec := flag.Int("bench-seconds", 0, "If > 0, print memory stats after N seconds and exit")
+	benchToggle := flag.Bool("bench-console-toggle", false, "When bench-seconds > 0, toggle Desktop -> Console Mode -> Desktop mid-session")
 	memProf := flag.String("memprofile", "", "Optional path to write heap profile on bench exit")
 	flag.Parse()
 
@@ -79,10 +80,11 @@ func main() {
 	go func() {
 		defer recoverAndReportCrash(*benchSec > 0)
 		err := gui.Run(ui.RunOptions{
-			AppVersion:       Version,
-			StartConsoleMode: *startConsole,
-			BenchSeconds:     *benchSec,
-			ShowMetrics:      os.Getenv("OPENGAMEHUB_DEV") == "1" || *benchSec > 0,
+			AppVersion:         Version,
+			StartConsoleMode:   *startConsole,
+			BenchSeconds:       *benchSec,
+			BenchConsoleToggle: *benchToggle,
+			ShowMetrics:        os.Getenv("OPENGAMEHUB_DEV") == "1" || *benchSec > 0,
 			OnBenchDone: func() {
 				if *memProf != "" {
 					if f, err := os.Create(*memProf); err == nil {

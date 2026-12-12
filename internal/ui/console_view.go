@@ -33,8 +33,10 @@ const (
 )
 
 type consoleState struct {
-	active       bool
-	nav          console.NavigationState
+	active          bool
+	hasPendingMode  bool
+	pendingWinMode  app.WindowMode
+	nav             console.NavigationState
 	categories   []console.Category
 	games        []domain.UnifiedGame
 	search       string
@@ -95,7 +97,8 @@ func (a *App) enterConsoleModeLocked(w *app.Window) {
 		a.mediaCtrl.Start()
 	}
 	if w != nil {
-		w.Option(app.Fullscreen.Option())
+		a.console.pendingWinMode = app.Fullscreen
+		a.console.hasPendingMode = true
 	}
 	logging.Infof("entered Console Mode (%d games)", len(a.console.games))
 
@@ -124,13 +127,35 @@ func (a *App) exitConsoleModeLocked(w *app.Window) {
 		a.mediaCtrl.Stop()
 	}
 	if w != nil {
-		w.Option(app.Windowed.Option())
+		a.console.pendingWinMode = app.Windowed
+		a.console.hasPendingMode = true
 	}
 	a.pruneCoverOpsLocked()
 	if a.svc != nil {
 		go a.svc.ReleasePostSyncMemory()
 	}
 	logging.Infof("exited Console Mode")
+}
+
+// flushPendingWindowMode applies Fullscreen/Windowed mode changes outside FrameEvent
+// and outside a.mu so Gio's Win32 message loop can never deadlock on WM_SIZE/FrameEvent.
+func (a *App) flushPendingWindowMode(w *app.Window) {
+	a.mu.Lock()
+	if !a.console.hasPendingMode {
+		a.mu.Unlock()
+		return
+	}
+	mode := a.console.pendingWinMode
+	a.console.hasPendingMode = false
+	a.mu.Unlock()
+
+	if w != nil {
+		if mode == app.Windowed {
+			go w.Option(app.Windowed.Option(), app.Size(unit.Dp(1280), unit.Dp(800)))
+		} else {
+			go w.Option(mode.Option())
+		}
+	}
 }
 
 func (a *App) rebuildConsoleCatalogLocked() {

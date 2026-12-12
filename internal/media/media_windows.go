@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -105,11 +106,11 @@ func tapVirtualKey(vk uintptr) {
 	_, _, _ = procKeybdEvent.Call(vk, 0, keyEventKeyUp, 0)
 }
 
-func findSpotifyWindow() (uintptr, string, bool) {
-	var foundHwnd uintptr
-	var foundTitle string
-
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+var (
+	spotifyEnumMu    sync.Mutex
+	spotifyFoundHwnd uintptr
+	spotifyFoundText string
+	spotifyEnumCB    = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
 			return 1
@@ -131,13 +132,19 @@ func findSpotifyWindow() (uintptr, string, bool) {
 		if title == "" {
 			return 1
 		}
-		foundHwnd = hwnd
-		foundTitle = title
+		spotifyFoundHwnd = hwnd
+		spotifyFoundText = title
 		return 0 // stop enumeration
 	})
+)
 
-	_, _, _ = procEnumWindows.Call(cb, 0)
-	return foundHwnd, foundTitle, foundHwnd != 0
+func findSpotifyWindow() (uintptr, string, bool) {
+	spotifyEnumMu.Lock()
+	defer spotifyEnumMu.Unlock()
+	spotifyFoundHwnd = 0
+	spotifyFoundText = ""
+	_, _, _ = procEnumWindows.Call(spotifyEnumCB, 0)
+	return spotifyFoundHwnd, spotifyFoundText, spotifyFoundHwnd != 0
 }
 
 func isSpotifyPID(pid uint32) bool {

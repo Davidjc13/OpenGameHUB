@@ -135,8 +135,8 @@ func (c *Controller) Start() {
 	stopCh := c.stopCh
 	c.mu.Unlock()
 
-	c.Refresh()
 	go func() {
+		c.Refresh()
 		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
 		for {

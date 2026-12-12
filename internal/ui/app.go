@@ -59,11 +59,12 @@ const (
 )
 
 type RunOptions struct {
-	AppVersion       string
-	StartConsoleMode bool
-	BenchSeconds     int
-	ShowMetrics      bool
-	OnBenchDone      func()
+	AppVersion         string
+	StartConsoleMode   bool
+	BenchSeconds       int
+	BenchConsoleToggle bool
+	ShowMetrics        bool
+	OnBenchDone        func()
 }
 
 type App struct {
@@ -317,6 +318,7 @@ func (a *App) Run(opts RunOptions) error {
 		a.mu.Lock()
 		a.enterConsoleModeLocked(w)
 		a.mu.Unlock()
+		a.flushPendingWindowMode(w)
 	}
 
 	if startupRefresh {
@@ -352,7 +354,23 @@ func (a *App) Run(opts RunOptions) error {
 
 	if opts.BenchSeconds > 0 {
 		go func() {
-			time.Sleep(time.Duration(opts.BenchSeconds) * time.Second)
+			if opts.BenchConsoleToggle {
+				time.Sleep(1500 * time.Millisecond)
+				a.mu.Lock()
+				a.enterConsoleModeLocked(w)
+				a.mu.Unlock()
+				w.Invalidate()
+
+				time.Sleep(2000 * time.Millisecond)
+				a.mu.Lock()
+				a.exitConsoleModeLocked(w)
+				a.mu.Unlock()
+				w.Invalidate()
+
+				time.Sleep(1500 * time.Millisecond)
+			} else {
+				time.Sleep(time.Duration(opts.BenchSeconds) * time.Second)
+			}
 			a.svc.ReleasePostSyncMemory()
 			time.Sleep(250 * time.Millisecond)
 			snap := winapi.CaptureMemorySnapshot()
@@ -387,6 +405,7 @@ func (a *App) Run(opts RunOptions) error {
 			a.handleEvents(gtx, w)
 			a.layoutRoot(gtx, w)
 			e.Frame(gtx.Ops)
+			a.flushPendingWindowMode(w)
 		}
 	}
 }
