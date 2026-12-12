@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
-	"github.com/Davidjc13/OpenGameHUB/internal/library"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 )
 
@@ -83,7 +82,7 @@ func (c *LegendaryClient) ListCloudGames(ctx context.Context, installed []domain
 		if g.Platform == domain.PlatformEpic && g.PlatformGameId != "" {
 			installedApps[strings.ToLower(g.PlatformGameId)] = struct{}{}
 		}
-		installedTitles[strings.ToLower(library.NormalizeTitle(g.Title))] = struct{}{}
+		installedTitles[strings.ToLower(domain.NormalizeTitle(g.Title))] = struct{}{}
 	}
 
 	var out []domain.UnifiedGame
@@ -98,7 +97,7 @@ func (c *LegendaryClient) ListCloudGames(ctx context.Context, installed []domain
 		if _, ok := installedApps[strings.ToLower(entry.AppName)]; ok {
 			continue
 		}
-		if _, ok := installedTitles[strings.ToLower(library.NormalizeTitle(title))]; ok {
+		if _, ok := installedTitles[strings.ToLower(domain.NormalizeTitle(title))]; ok {
 			continue
 		}
 
@@ -112,7 +111,7 @@ func (c *LegendaryClient) ListCloudGames(ctx context.Context, installed []domain
 			CatalogCoverUrl: pickEpicCoverURL(entry.Metadata.KeyImages),
 			LaunchSpec:      domain.ProtocolLaunch(installURL),
 		}
-		if !library.IsExcluded(game) {
+		if !domain.IsExcluded(game) {
 			out = append(out, game)
 		}
 	}

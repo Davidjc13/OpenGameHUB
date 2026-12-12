@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
-	"github.com/Davidjc13/OpenGameHUB/internal/library"
 )
 
 type itemManifest struct {
@@ -47,7 +46,7 @@ func ScanInstalledManifests() []domain.UnifiedGame {
 				continue
 			}
 			seenPaths[key] = struct{}{}
-			if !library.IsExcluded(game) {
+			if !domain.IsExcluded(game) {
 				games = append(games, game)
 			}
 		}
@@ -89,7 +88,7 @@ func parseManifestFile(path string) (domain.UnifiedGame, bool) {
 	normPath = strings.TrimRight(normPath, `\/`)
 
 	spec := domain.ProtocolLaunch("com.epicgames.launcher://apps/" + url.PathEscape(appName) + "?action=launch&silent=true")
-	if exe := library.FindBestGameExecutable(installPath); exe != "" {
+	if exe := domain.FindBestGameExecutable(installPath); exe != "" {
 		spec = domain.ExecutableLaunch(exe)
 	}
 
