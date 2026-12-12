@@ -29,8 +29,10 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/covers"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
+	"github.com/Davidjc13/OpenGameHUB/internal/input"
 	"github.com/Davidjc13/OpenGameHUB/internal/library"
 	"github.com/Davidjc13/OpenGameHUB/internal/logging"
+	"github.com/Davidjc13/OpenGameHUB/internal/media"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 	"github.com/Davidjc13/OpenGameHUB/internal/updates"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
@@ -57,10 +59,11 @@ const (
 )
 
 type RunOptions struct {
-	AppVersion   string
-	BenchSeconds int
-	ShowMetrics  bool
-	OnBenchDone  func()
+	AppVersion       string
+	StartConsoleMode bool
+	BenchSeconds     int
+	ShowMetrics      bool
+	OnBenchDone      func()
 }
 
 type App struct {
@@ -71,6 +74,9 @@ type App struct {
 	appVersion string
 	decodeSem  chan struct{}
 	discordIPC *winapi.DiscordIPC
+	padPoller  *input.XInputPoller
+	mediaCtrl  *media.Controller
+	console    consoleState
 
 	mu            sync.Mutex
 	rawGames      []domain.UnifiedGame
@@ -139,6 +145,7 @@ type App struct {
 	btnDelCol       widget.Clickable
 	btnRenameCol    widget.Clickable
 	btnRefresh      widget.Clickable
+	btnConsoleMode  widget.Clickable
 	btnSettings     widget.Clickable
 	btnAddCustom    widget.Clickable
 	btnGridView     widget.Clickable
@@ -244,6 +251,7 @@ func NewApp(svc *library.Service) *App {
 	a.detailList.Axis = layout.Vertical
 	a.settingsList.Axis = layout.Vertical
 	a.dialogList.Axis = layout.Vertical
+	a.initConsoleState()
 	return a
 }
 
@@ -295,6 +303,21 @@ func (a *App) Run(opts RunOptions) error {
 	stopTicker := make(chan struct{})
 	defer close(stopTicker)
 	defer a.discordIPC.Close()
+
+	a.mediaCtrl = media.NewController(nil, nil, func() { w.Invalidate() })
+	defer a.mediaCtrl.Stop()
+
+	a.padPoller = input.NewXInputPoller(func(prev, cur input.GamepadButtons, elapsed time.Duration) {
+		a.handleGamepadFrame(w, prev, cur, elapsed)
+	})
+	a.padPoller.Start()
+	defer a.padPoller.Stop()
+
+	if opts.StartConsoleMode {
+		a.mu.Lock()
+		a.enterConsoleModeLocked(w)
+		a.mu.Unlock()
+	}
 
 	if startupRefresh {
 		a.mu.Lock()
@@ -381,6 +404,15 @@ func (a *App) handleKeyEvents(gtx layout.Context, w *app.Window) {
 		}
 
 		a.mu.Lock()
+		if a.handleConsoleKeyEventLocked(ke, w) {
+			a.mu.Unlock()
+			continue
+		}
+		if ke.Name == key.NameF11 && a.activeModal == modalNone {
+			a.enterConsoleModeLocked(w)
+			a.mu.Unlock()
+			continue
+		}
 		hkCtx := HotkeyContext{
 			SearchFocused: gtx.Focused(&a.searchEditor),
 			EditorFocused: a.activeModal != modalNone && (gtx.Focused(&a.colNameEditor) || gtx.Focused(&a.customTitleEd) || gtx.Focused(&a.customExeEd)),
@@ -445,6 +477,11 @@ func (a *App) handleKeyEvents(gtx layout.Context, w *app.Window) {
 func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if a.console.active {
+		a.handleConsoleEventsLocked(gtx, w)
+		return
+	}
 
 	if a.activeModal != modalNone {
 		a.handleModalEventsLocked(gtx, w)
@@ -538,6 +575,10 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	if a.btnCardLarger.Clicked(gtx) {
 		a.cardSize = ClampCardSize(a.cardSize + 20)
 		a.persistDisplayPrefsLocked()
+	}
+	if a.btnConsoleMode.Clicked(gtx) {
+		a.enterConsoleModeLocked(w)
+		return
 	}
 	if a.btnSettings.Clicked(gtx) {
 		a.openSettingsModalLocked()
@@ -787,6 +828,9 @@ func (a *App) rebuildGroupedAndFilterLocked() {
 		}
 	}
 	a.applyFilterLocked()
+	if a.console.active {
+		a.rebuildConsoleCatalogLocked()
+	}
 }
 
 func (a *App) applyFilterLocked() {
@@ -974,11 +1018,30 @@ func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
 	paint.Fill(gtx.Ops, a.pal.Bg)
 
 	a.mu.Lock()
+	consoleActive := a.console.active
 	activeModal := a.activeModal
 	showDev := a.showDevUI
 	mem := a.memSnap
 	loadedCovers := len(a.imageOps)
 	a.mu.Unlock()
+
+	if consoleActive {
+		return layout.Stack{}.Layout(gtx,
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				return a.layoutConsoleMode(gtx, w)
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				if !showDev {
+					return layout.Dimensions{}
+				}
+				return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Right: unit.Dp(12), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return a.layoutDevMetricsOverlay(gtx, mem, loadedCovers)
+					})
+				})
+			}),
+		)
+	}
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -1312,6 +1375,14 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window) layout.Dimensions {
 									btn.Background = a.pal.Surface
 									btn.Color = a.pal.Muted
 								}
+								btn.TextSize = ScaledSp(12, a.fontScale)
+								return btn.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								btn := material.Button(a.theme, &a.btnConsoleMode, i18n.T("ConsoleMode"))
+								btn.Background = a.pal.Surface
+								btn.Color = a.pal.Text
 								btn.TextSize = ScaledSp(12, a.fontScale)
 								return btn.Layout(gtx)
 							}),
