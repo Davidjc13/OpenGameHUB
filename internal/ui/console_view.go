@@ -765,7 +765,7 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 			})
 		}),
 		// Floating Volume OSD
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if !mediaSnap.OSDVisible || guideOpen {
 				return layout.Dimensions{}
 			}
@@ -776,14 +776,14 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 			})
 		}),
 		// Media Guide Overlay (4-column Avalonia card layout)
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if !guideOpen {
 				return layout.Dimensions{}
 			}
 			return a.layoutConsoleMediaGuide(gtx, mediaSnap)
 		}),
 		// On-Screen Keyboard Overlay
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if !kbOpen {
 				return layout.Dimensions{}
 			}
@@ -793,6 +793,9 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 }
 
 func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationState, search string, compact bool) layout.Dimensions {
+	if gtx.Constraints.Max.X > 0 && gtx.Constraints.Max.X < 1<<20 {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+	}
 	searchH := unit.Dp(48)
 	if compact {
 		searchH = unit.Dp(40)
@@ -822,10 +825,12 @@ func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationStat
 				if gtx.Constraints.Max.X < maxW {
 					maxW = gtx.Constraints.Max.X
 				}
+				if maxW < 0 {
+					maxW = 0
+				}
 				hPx := gtx.Dp(searchH)
-				r := hPx / 2
+				r := clampConsoleRadius(hPx/2, maxW, hPx)
 				return a.console.btnSearch.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints = layout.Exact(image.Pt(maxW, hPx))
 					rr := clip.RRect{Rect: image.Rect(0, 0, maxW, hPx), NW: r, NE: r, SW: r, SE: r}
 					bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
 					if a.console.btnSearch.Hovered() {
@@ -839,30 +844,41 @@ func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationStat
 						borderW = float32(gtx.Dp(2))
 					}
 					paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
-					layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return DrawIcon(gtx, IconSearch, unit.Dp(16), DarkPalette.Muted)
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Body1(a.theme, searchText)
-									lbl.Color = searchCol
-									lbl.TextSize = unit.Sp(14)
-									lbl.MaxLines = 1
-									return lbl.Layout(gtx)
-								}),
-							)
-						})
+
+					// Record content with Min = 0 so icon + text vertically center cleanly inside hPx.
+					innerGtx := gtx
+					innerGtx.Constraints = layout.Constraints{Max: image.Pt(maxW, hPx)}
+					macro := op.Record(gtx.Ops)
+					innerDims := layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return DrawIcon(gtx, IconSearch, unit.Dp(16), DarkPalette.Muted)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Body1(a.theme, searchText)
+								lbl.Color = searchCol
+								lbl.TextSize = unit.Sp(14)
+								lbl.MaxLines = 1
+								return lbl.Layout(gtx)
+							}),
+						)
 					})
+					call := macro.Stop()
+					offY := (hPx - innerDims.Size.Y) / 2
+					if offY < 0 {
+						offY = 0
+					}
+					st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+					call.Add(gtx.Ops)
+					st.Pop()
 					return layout.Dimensions{Size: image.Pt(maxW, hPx)}
 				})
 			})
 		}),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.consoleRoundPill(gtx, &a.console.btnExit, i18n.T("ExitConsoleMode"), nav.Menu == console.RegionExit, false, unit.Dp(24))
+			return a.consoleRoundPill(gtx, &a.console.btnExit, i18n.T("ExitConsoleMode"), nav.Menu == console.RegionExit, false, unit.Dp(24), unit.Dp(40))
 		}),
 	)
 }
@@ -928,14 +944,36 @@ func (a *App) layoutConsoleHero(gtx layout.Context, nav console.NavigationState,
 			lbl.MaxLines = 2
 			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, lbl.Layout)
 		}),
-		// Giant Play pill (220x60 / 180x50, Radius 32) + Favorite pill
+		// Giant Play pill (220x60 / 180x50, Radius 32, widens gracefully for long labels) + Favorite pill
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					wPx, hPx := gtx.Dp(playW), gtx.Dp(playH)
-					r := hPx / 2
+					minW, hPx := gtx.Dp(playW), gtx.Dp(playH)
 					return a.console.btnPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints = layout.Exact(image.Pt(wPx, hPx))
+						padX := gtx.Dp(28)
+						lblGtx := gtx
+						lblGtx.Constraints.Min = image.Point{}
+						if lblGtx.Constraints.Max.X > 2*padX {
+							lblGtx.Constraints.Max.X -= 2 * padX
+						}
+						lblGtx.Constraints.Max.Y = hPx
+						macro := op.Record(gtx.Ops)
+						lbl := material.H6(a.theme, actionLabel)
+						lbl.Color = DarkPalette.TextOnCover
+						lbl.Font.Weight = font.SemiBold
+						lbl.TextSize = unit.Sp(18)
+						lbl.MaxLines = 1
+						lblDims := lbl.Layout(lblGtx)
+						call := macro.Stop()
+
+						wPx := minW
+						if needed := lblDims.Size.X + 2*padX; needed > wPx {
+							wPx = needed
+						}
+						if gtx.Constraints.Max.X > 0 && wPx > gtx.Constraints.Max.X {
+							wPx = gtx.Constraints.Max.X
+						}
+						r := clampConsoleRadius(hPx/2, wPx, hPx)
 						bg := DarkPalette.Accent
 						if a.console.btnPlay.Hovered() {
 							bg = DarkPalette.AccentHover
@@ -945,12 +983,11 @@ func (a *App) layoutConsoleHero(gtx layout.Context, nav console.NavigationState,
 						if nav.Menu == console.RegionPlay {
 							paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(2))}.Op())
 						}
-						layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							lbl := material.H6(a.theme, actionLabel)
-							lbl.Color = DarkPalette.TextOnCover
-							lbl.Font.Weight = font.SemiBold
-							lbl.TextSize = unit.Sp(18)
-							return lbl.Layout(gtx)
+						centerGtx := gtx
+						centerGtx.Constraints = layout.Exact(image.Pt(wPx, hPx))
+						layout.Center.Layout(centerGtx, func(gtx layout.Context) layout.Dimensions {
+							call.Add(gtx.Ops)
+							return lblDims
 						})
 						return layout.Dimensions{Size: image.Pt(wPx, hPx)}
 					})
@@ -958,7 +995,7 @@ func (a *App) layoutConsoleHero(gtx layout.Context, nav console.NavigationState,
 				layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					hPx := gtx.Dp(playH)
-					r := hPx / 2
+					r := clampConsoleRadius(hPx/2, hPx, hPx)
 					return a.console.btnFav.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						gtx.Constraints = layout.Exact(image.Pt(hPx, hPx))
 						bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
@@ -975,6 +1012,7 @@ func (a *App) layoutConsoleHero(gtx layout.Context, nav console.NavigationState,
 							col = DarkPalette.Favorite
 						}
 						layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min = image.Point{}
 							return DrawIcon(gtx, icon, unit.Dp(22), col)
 						})
 						return layout.Dimensions{Size: image.Pt(hPx, hPx)}
@@ -1005,7 +1043,7 @@ func (a *App) layoutConsoleCategories(gtx layout.Context, nav console.Navigation
 		macro := op.Record(gtx.Ops)
 		cgtx := gtx
 		cgtx.Constraints.Min = image.Point{}
-		dims := a.consoleRoundPill(cgtx, &a.console.catBtns[i], label, focused, selected, unit.Dp(20))
+		dims := a.consoleRoundPill(cgtx, &a.console.catBtns[i], label, focused, selected, unit.Dp(20), unit.Dp(36))
 		call := macro.Stop()
 
 		if x > 0 && x+dims.Size.X > maxW {
@@ -1065,22 +1103,34 @@ func (a *App) layoutConsoleCarousel(gtx layout.Context, w *app.Window, nav conso
 		if isFocused {
 			cw, ch = selW, selH
 		}
+		rightGap := gap
+		if idx == end-1 {
+			rightGap = 0
+		}
 		cards = append(cards, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Right: gap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Right: rightGap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return a.console.carouselBtns[slot].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints = layout.Exact(image.Pt(cw, ch))
-					r := gtx.Dp(16)
+					cardExact := layout.Exact(image.Pt(cw, ch))
+					gtx.Constraints = cardExact
+					r := clampConsoleRadius(gtx.Dp(16), cw, ch)
 					rr := clip.RRect{Rect: image.Rect(0, 0, cw, ch), NW: r, NE: r, SW: r, SE: r}
 					st := rr.Push(gtx.Ops)
 
 					paint.FillShape(gtx.Ops, DarkPalette.BgCover, clip.Rect{Max: image.Pt(cw, ch)}.Op())
 					if imgOp, ok := a.ensureCoverLoaded(g, w, isFocused); ok {
-						widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
+						imgGtx := gtx
+						imgGtx.Constraints = cardExact
+						widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(imgGtx)
 					} else {
 						paint.FillShape(gtx.Ops, PlatformPlaceholderColor(g.Platform, g.IsInstalled), clip.Rect{Max: image.Pt(cw, ch)}.Op())
-						lbl := material.Caption(a.theme, g.Platform.Label())
-						lbl.Color = DarkPalette.Muted
-						layout.Center.Layout(gtx, lbl.Layout)
+						centerGtx := gtx
+						centerGtx.Constraints = cardExact
+						layout.Center.Layout(centerGtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min = image.Point{}
+							lbl := material.Caption(a.theme, g.Platform.Label())
+							lbl.Color = DarkPalette.Muted
+							return lbl.Layout(gtx)
+						})
 					}
 
 					if !g.IsInstalled {
@@ -1089,11 +1139,17 @@ func (a *App) layoutConsoleCarousel(gtx layout.Context, w *app.Window, nav conso
 
 					// Bottom gradient scrim + title
 					scrimH := gtx.Dp(86)
+					if scrimH > ch {
+						scrimH = ch
+					}
 					paintVerticalGradient(gtx.Ops, image.Rect(0, ch-scrimH, cw, ch), []gradientStop{
 						{Offset: 0.0, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0x00}},
 						{Offset: 1.0, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xEE}},
 					})
-					layout.SW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					swGtx := gtx
+					swGtx.Constraints = cardExact
+					layout.SW.Layout(swGtx, func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints.Min = image.Point{}
 						return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Body2(a.theme, g.Title)
 							lbl.Color = DarkPalette.TextOnCover
@@ -1106,16 +1162,20 @@ func (a *App) layoutConsoleCarousel(gtx layout.Context, w *app.Window, nav conso
 
 					// Circular top-right favorite badge
 					if g.IsFavorite {
-						layout.NE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						neGtx := gtx
+						neGtx.Constraints = cardExact
+						layout.NE.Layout(neGtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min = image.Point{}
 							return layout.Inset{Top: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								sz := gtx.Dp(28)
-								hr := sz / 2
+								hr := clampConsoleRadius(sz/2, sz, sz)
 								paint.FillShape(gtx.Ops, color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xCC}, clip.RRect{
 									Rect: image.Rect(0, 0, sz, sz), NW: hr, NE: hr, SW: hr, SE: hr,
 								}.Op(gtx.Ops))
 								cgtx := gtx
 								cgtx.Constraints = layout.Exact(image.Pt(sz, sz))
 								return layout.Center.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
+									gtx.Constraints.Min = image.Point{}
 									return DrawIcon(gtx, IconStar, unit.Dp(14), DarkPalette.Favorite)
 								})
 							})
@@ -1199,11 +1259,12 @@ func (a *App) layoutConsoleHintsBar(gtx layout.Context, usingGamepad, kbOpen boo
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					if s.circle {
 						sz := gtx.Dp(22)
-						hr := sz / 2
+						hr := clampConsoleRadius(sz/2, sz, sz)
 						paint.FillShape(gtx.Ops, s.bg, clip.RRect{Rect: image.Rect(0, 0, sz, sz), NW: hr, NE: hr, SW: hr, SE: hr}.Op(gtx.Ops))
 						cgtx := gtx
 						cgtx.Constraints = layout.Exact(image.Pt(sz, sz))
 						layout.Center.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min = image.Point{}
 							lbl := material.Caption(a.theme, s.glyph)
 							lbl.Color = color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xFF}
 							if s.glyph == "X" || s.glyph == "B" {
@@ -1216,8 +1277,10 @@ func (a *App) layoutConsoleHintsBar(gtx layout.Context, usingGamepad, kbOpen boo
 						return layout.Dimensions{Size: image.Pt(sz, sz)}
 					}
 					// Keycap / shoulder pill
+					innerGtx := gtx
+					innerGtx.Constraints.Min = image.Point{}
 					macro := op.Record(gtx.Ops)
-					dims := layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					dims := layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
 						lbl := material.Caption(a.theme, s.glyph)
 						lbl.Color = DarkPalette.Text
 						lbl.Font.Weight = font.SemiBold
@@ -1225,7 +1288,7 @@ func (a *App) layoutConsoleHintsBar(gtx layout.Context, usingGamepad, kbOpen boo
 						return lbl.Layout(gtx)
 					})
 					call := macro.Stop()
-					r := gtx.Dp(6)
+					r := clampConsoleRadius(gtx.Dp(6), dims.Size.X, dims.Size.Y)
 					rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 					paint.FillShape(gtx.Ops, s.bg, rr.Op(gtx.Ops))
 					paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
@@ -1248,6 +1311,9 @@ func (a *App) layoutConsoleHintsBar(gtx layout.Context, usingGamepad, kbOpen boo
 // layoutConsoleFooterDock renders Avalonia's bottom-left MediaDock (Radius 18, Prev / blue Play-Pause with hold-X charge arc / Next / Volume / Track)
 // plus bottom-right carousel index & clock.
 func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.NavigationState, m media.Snapshot, charging bool, chargeProg float64, totalGames int) layout.Dimensions {
+	if gtx.Constraints.Max.X > 0 && gtx.Constraints.Max.X < 1<<20 {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+	}
 	trackTitle := m.Title
 	if trackTitle == "" {
 		trackTitle = i18n.T("ConsoleMediaGuideTitle")
@@ -1268,10 +1334,24 @@ func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.Navigation
 	}
 
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-		// Bottom-left MediaDock
+		// Bottom-left MediaDock (clamped max width so it never crowds right counter/clock)
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			dockMaxW := gtx.Dp(520)
+			if maxAllowed := gtx.Constraints.Max.X - gtx.Dp(200); maxAllowed > 0 && dockMaxW > maxAllowed {
+				dockMaxW = maxAllowed
+			}
+			if dockMaxW > gtx.Constraints.Max.X {
+				dockMaxW = gtx.Constraints.Max.X
+			}
+			if dockMaxW < 0 {
+				dockMaxW = 0
+			}
+			dockGtx := gtx
+			dockGtx.Constraints.Min = image.Point{}
+			dockGtx.Constraints.Max.X = dockMaxW
+
 			macro := op.Record(gtx.Ops)
-			dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(14)}.Layout(dockGtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return a.avaloniaIconBtn(gtx, &a.console.btnMediaPrev, IconPrev, color.NRGBA{}, DarkPalette.Text, unit.Dp(32))
@@ -1280,7 +1360,7 @@ func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.Navigation
 					// Circular blue Play/Pause button with hold-X charge ring
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						sz := gtx.Dp(40)
-						hr := sz / 2
+						hr := clampConsoleRadius(sz/2, sz, sz)
 						return a.console.btnMediaToggle.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							gtx.Constraints = layout.Exact(image.Pt(sz, sz))
 							bg := DarkPalette.Accent
@@ -1289,6 +1369,7 @@ func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.Navigation
 							}
 							paint.FillShape(gtx.Ops, bg, clip.RRect{Rect: image.Rect(0, 0, sz, sz), NW: hr, NE: hr, SW: hr, SE: hr}.Op(gtx.Ops))
 							layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								gtx.Constraints.Min = image.Point{}
 								return DrawIcon(gtx, playIcon, unit.Dp(18), DarkPalette.TextOnCover)
 							})
 							if charging && chargeProg > 0 {
@@ -1341,7 +1422,7 @@ func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.Navigation
 				)
 			})
 			call := macro.Stop()
-			r := gtx.Dp(18)
+			r := clampConsoleRadius(gtx.Dp(18), dims.Size.X, dims.Size.Y)
 			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 			paint.FillShape(gtx.Ops, color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}, rr.Op(gtx.Ops))
 			borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x26}
@@ -1354,7 +1435,10 @@ func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.Navigation
 			call.Add(gtx.Ops)
 			return dims
 		}),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Min.X, 0)}
+		}),
 		// Bottom-right game counter + clock
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			meta := time.Now().Format("15:04")
@@ -1365,6 +1449,7 @@ func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.Navigation
 			lbl.Color = DarkPalette.Muted
 			lbl.Font.Weight = font.Medium
 			lbl.TextSize = unit.Sp(13)
+			lbl.MaxLines = 1
 			return lbl.Layout(gtx)
 		}),
 	)
@@ -1377,8 +1462,10 @@ func (a *App) layoutConsoleVolumeOSD(gtx layout.Context, m media.Snapshot) layou
 		icon = IconMute
 		text = i18n.T("MediaMuted")
 	}
+	innerGtx := gtx
+	innerGtx.Constraints.Min = image.Point{}
 	macro := op.Record(gtx.Ops)
-	dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -1398,19 +1485,24 @@ func (a *App) layoutConsoleVolumeOSD(gtx layout.Context, m media.Snapshot) layou
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				wPx, hPx := gtx.Dp(180), gtx.Dp(6)
 				fillW := wPx * m.Volume / 100
-				if m.Muted {
+				if m.Muted || fillW < 0 {
 					fillW = 0
 				}
-				paint.FillShape(gtx.Ops, DarkPalette.Border, clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), SE: 3, SW: 3, NW: 3, NE: 3}.Op(gtx.Ops))
+				if fillW > wPx {
+					fillW = wPx
+				}
+				trackR := clampConsoleRadius(hPx/2, wPx, hPx)
+				paint.FillShape(gtx.Ops, DarkPalette.Border, clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), SE: trackR, SW: trackR, NW: trackR, NE: trackR}.Op(gtx.Ops))
 				if fillW > 0 {
-					paint.FillShape(gtx.Ops, DarkPalette.Accent, clip.RRect{Rect: image.Rect(0, 0, fillW, hPx), SE: 3, SW: 3, NW: 3, NE: 3}.Op(gtx.Ops))
+					fillR := clampConsoleRadius(hPx/2, fillW, hPx)
+					paint.FillShape(gtx.Ops, DarkPalette.Accent, clip.RRect{Rect: image.Rect(0, 0, fillW, hPx), SE: fillR, SW: fillR, NW: fillR, NE: fillR}.Op(gtx.Ops))
 				}
 				return layout.Dimensions{Size: image.Pt(wPx, hPx)}
 			}),
 		)
 	})
 	call := macro.Stop()
-	r := gtx.Dp(14)
+	r := clampConsoleRadius(gtx.Dp(14), dims.Size.X, dims.Size.Y)
 	rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 	paint.FillShape(gtx.Ops, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xEC}, rr.Op(gtx.Ops))
 	paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
@@ -1423,10 +1515,13 @@ func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layo
 	paint.Fill(gtx.Ops, color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xBB})
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		wPx := gtx.Dp(720)
-		if maxW := gtx.Constraints.Max.X - gtx.Dp(48); wPx > maxW {
+		if maxW := gtx.Constraints.Max.X - gtx.Dp(48); maxW > 0 && wPx > maxW {
 			wPx = maxW
 		}
-		gtx.Constraints.Min.X = wPx
+		if wPx < 0 {
+			wPx = 0
+		}
+		gtx.Constraints.Min = image.Pt(wPx, 0)
 		gtx.Constraints.Max.X = wPx
 
 		track := m.Title
@@ -1453,6 +1548,9 @@ func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layo
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				// Header + Close
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if gtx.Constraints.Max.X > 0 && gtx.Constraints.Max.X < 1<<20 {
+						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					}
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							lbl := material.H5(a.theme, i18n.T("ConsoleMediaGuideTitle"))
@@ -1461,7 +1559,7 @@ func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layo
 							return lbl.Layout(gtx)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.consoleRoundPill(gtx, &a.console.btnGuideClose, i18n.T("ConsoleMediaGuideClose"), false, false, unit.Dp(18))
+							return a.consoleRoundPill(gtx, &a.console.btnGuideClose, i18n.T("ConsoleMediaGuideClose"), false, false, unit.Dp(18), unit.Dp(36))
 						}),
 					)
 				}),
@@ -1480,6 +1578,9 @@ func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layo
 				layout.Rigid(layout.Spacer{Height: unit.Dp(20)}.Layout),
 				// 4-column action cards (Previous, Play/Pause, Next, Mute)
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if gtx.Constraints.Max.X > 0 && gtx.Constraints.Max.X < 1<<20 {
+						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					}
 					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return a.consoleMediaGuideCard(gtx, &a.console.btnMediaPrev, IconPrev, i18n.T("MediaPrevious"), false)
@@ -1501,9 +1602,12 @@ func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layo
 				layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
 				// Volume bar row
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if gtx.Constraints.Max.X > 0 && gtx.Constraints.Max.X < 1<<20 {
+						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					}
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.consoleRoundPill(gtx, &a.console.btnVolDown, "LT -", false, false, unit.Dp(16))
+							return a.consoleRoundPill(gtx, &a.console.btnVolDown, "LT -", false, false, unit.Dp(16), unit.Dp(36))
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -1524,14 +1628,14 @@ func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layo
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.consoleRoundPill(gtx, &a.console.btnVolUp, "+ RT", false, false, unit.Dp(16))
+							return a.consoleRoundPill(gtx, &a.console.btnVolUp, "+ RT", false, false, unit.Dp(16), unit.Dp(36))
 						}),
 					)
 				}),
 			)
 		})
 		call := macro.Stop()
-		r := gtx.Dp(24)
+		r := clampConsoleRadius(gtx.Dp(24), dims.Size.X, dims.Size.Y)
 		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 		paint.FillShape(gtx.Ops, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xF5}, rr.Op(gtx.Ops))
 		paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
@@ -1548,8 +1652,10 @@ func (a *App) consoleMediaGuideCard(gtx layout.Context, click *widget.Clickable,
 		} else if click.Hovered() {
 			bg = DarkPalette.CardHover
 		}
+		innerGtx := gtx
+		innerGtx.Constraints.Min = image.Point{}
 		macro := op.Record(gtx.Ops)
-		dims := layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		dims := layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return DrawIcon(gtx, icon, unit.Dp(22), DarkPalette.TextOnCover)
@@ -1566,13 +1672,25 @@ func (a *App) consoleMediaGuideCard(gtx layout.Context, click *widget.Clickable,
 			)
 		})
 		call := macro.Stop()
+		origW, origH := dims.Size.X, dims.Size.Y
 		if gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
 			dims.Size.X = gtx.Constraints.Max.X
 		}
-		r := gtx.Dp(14)
+		if minH := gtx.Dp(76); dims.Size.Y < minH {
+			dims.Size.Y = minH
+		}
+		r := clampConsoleRadius(gtx.Dp(14), dims.Size.X, dims.Size.Y)
 		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 		paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
-		call.Add(gtx.Ops)
+		offX := (dims.Size.X - origW) / 2
+		offY := (dims.Size.Y - origH) / 2
+		if offX > 0 || offY > 0 {
+			st := op.Offset(image.Pt(offX, offY)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			st.Pop()
+		} else {
+			call.Add(gtx.Ops)
+		}
 		return dims
 	})
 }
@@ -1588,6 +1706,7 @@ func (a *App) layoutConsoleOSK(gtx layout.Context, search string, compact bool) 
 	}
 
 	return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min = image.Point{}
 		return layout.Inset{Bottom: unit.Dp(36), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			maxW := gtx.Dp(920)
 			if gtx.Constraints.Max.X < maxW {
@@ -1636,17 +1755,19 @@ func (a *App) layoutConsoleOSK(gtx layout.Context, search string, compact bool) 
 										} else if focused || a.console.kbBtns[r][c].Hovered() {
 											bg = DarkPalette.CardHover
 										}
-										kr := gtx.Dp(10)
+										kr := clampConsoleRadius(gtx.Dp(10), kw, keyH)
 										krr := clip.RRect{Rect: image.Rect(0, 0, kw, keyH), NW: kr, NE: kr, SW: kr, SE: kr}
 										paint.FillShape(gtx.Ops, bg, krr.Op(gtx.Ops))
 										if focused {
 											paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, clip.Stroke{Path: krr.Path(gtx.Ops), Width: float32(gtx.Dp(2))}.Op())
 										}
 										layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											gtx.Constraints.Min = image.Point{}
 											lbl := material.Body2(a.theme, keyObj.Label)
 											lbl.Color = DarkPalette.TextOnCover
 											lbl.Font.Weight = font.SemiBold
 											lbl.TextSize = unit.Sp(14)
+											lbl.MaxLines = 1
 											return lbl.Layout(gtx)
 										})
 										return layout.Dimensions{Size: image.Pt(kw, keyH)}
@@ -1654,15 +1775,13 @@ func (a *App) layoutConsoleOSK(gtx layout.Context, search string, compact bool) 
 								})
 							}))
 						}
-						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
-						})
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
 					}))
 				}
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+				return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, rows...)
 			})
 			call := macro.Stop()
-			r := gtx.Dp(24)
+			r := clampConsoleRadius(gtx.Dp(24), dims.Size.X, dims.Size.Y)
 			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 			paint.FillShape(gtx.Ops, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xF5}, rr.Op(gtx.Ops))
 			paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
@@ -1672,7 +1791,21 @@ func (a *App) layoutConsoleOSK(gtx layout.Context, search string, compact bool) 
 	})
 }
 
-func (a *App) consoleRoundPill(gtx layout.Context, click *widget.Clickable, label string, focused, selected bool, radius unit.Dp) layout.Dimensions {
+// clampConsoleRadius prevents Gio clip.RRect corner pinching when radius exceeds half width or half height.
+func clampConsoleRadius(r, w, h int) int {
+	if r <= 0 || w <= 0 || h <= 0 {
+		return 0
+	}
+	if maxR := w / 2; r > maxR {
+		r = maxR
+	}
+	if maxR := h / 2; r > maxR {
+		r = maxR
+	}
+	return r
+}
+
+func (a *App) consoleRoundPill(gtx layout.Context, click *widget.Clickable, label string, focused, selected bool, radius, minH unit.Dp) layout.Dimensions {
 	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
 		if selected {
@@ -1680,8 +1813,10 @@ func (a *App) consoleRoundPill(gtx layout.Context, click *widget.Clickable, labe
 		} else if click.Hovered() {
 			bg = DarkPalette.CardHover
 		}
+		innerGtx := gtx
+		innerGtx.Constraints.Min = image.Point{}
 		macro := op.Record(gtx.Ops)
-		dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Body2(a.theme, strings.TrimSpace(label))
 			lbl.Color = DarkPalette.TextOnCover
 			lbl.Font.Weight = font.SemiBold
@@ -1690,7 +1825,16 @@ func (a *App) consoleRoundPill(gtx layout.Context, click *widget.Clickable, labe
 			return lbl.Layout(gtx)
 		})
 		call := macro.Stop()
-		r := gtx.Dp(radius)
+
+		origW, origH := dims.Size.X, dims.Size.Y
+		minHPx := gtx.Dp(minH)
+		if dims.Size.Y < minHPx {
+			dims.Size.Y = minHPx
+		}
+		if dims.Size.X < dims.Size.Y {
+			dims.Size.X = dims.Size.Y
+		}
+		r := clampConsoleRadius(gtx.Dp(radius), dims.Size.X, dims.Size.Y)
 		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 		paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
 		borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x28}
@@ -1700,7 +1844,15 @@ func (a *App) consoleRoundPill(gtx layout.Context, click *widget.Clickable, labe
 			borderW = float32(gtx.Dp(2))
 		}
 		paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
-		call.Add(gtx.Ops)
+		offX := (dims.Size.X - origW) / 2
+		offY := (dims.Size.Y - origH) / 2
+		if offX > 0 || offY > 0 {
+			st := op.Offset(image.Pt(offX, offY)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			st.Pop()
+		} else {
+			call.Add(gtx.Ops)
+		}
 		return dims
 	})
 }
