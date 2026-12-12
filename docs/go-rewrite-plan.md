@@ -7,18 +7,14 @@
 - Preserve **100% compatibility** with existing `%LocalAppData%\OpenGameHUB` user data (`library.db`, `settings.json`, DPAPI `secrets.dat`, `xbox/*.dat`, `covers/`, stable game IDs).
 - Keep C# dependencies (`GameLib.NET`, `GameFinder.StoreHandlers.EADesktop`, `GameFinder.StoreHandlers.Xbox`) and `legendary.exe` (Epic/Heroic CLI) **strictly out-of-process and ephemeral** during transition so they occupy **0 MB** when idle, with a phased roadmap to replace every one in pure Go.
 
-## Architecture (Strangler Fig + Ephemeral Helpers)
+## Final Architecture (100% Pure Go Runtime + Single Ephemeral OAuth Helper)
 
 1. **Main Process (`cmd/opengamehub`, pure Go + Gio D3D11 UI)**:
-   - No .NET CLR, no WebView2, no Skia/ANGLE overhead.
-   - Tuned Go runtime (`GOGC=50`, `GOMEMLIMIT=64MiB`), `PRAGMA cache_size = -2000` (2 MiB SQLite cache), bounded LRU cover cache (`48` downscaled thumbnails), max 2 concurrent cover decoders.
-2. **Ephemeral C# Bridge (`bridge/OghCSharpBridge` -> `ogh-bridge.exe`)**:
-   - Headless .NET 8 console tool invoked **only** during library scan (`scan-installed`, `scan-xbox`, `ea-decrypt <path>`).
-   - Emits JSON on `stdout` and exits immediately; Windows reclaims 100% of CLR/GameLib/GameFinder memory on exit.
-3. **Ephemeral OAuth WebView2 (`cmd/ogh-auth`, Phase 2)**:
-   - Isolated child process for Steam/Epic/Xbox/Battle.net login; destroys `AuthProfile/{uuid}` and exits on completion (0 MB resident).
-4. **Epic / `legendary.exe` (temporary -> Phase 5 pure Go)**:
-   - Invoked via `os/exec` (`internal/providers/epic/legendary.go`) until replaced by a native Go Epic OAuth2 + Assets/Catalog client storing tokens in DPAPI.
+   - Zero .NET CLR, zero WebView2, zero Skia/ANGLE, zero Python/`legendary.exe` in scanning or runtime.
+   - Tuned Go runtime (`GOGC=25`, `GOMEMLIMIT=32MiB`), `PRAGMA cache_size = -2000` (2 MiB SQLite cache), bounded LRU cover cache (`48` downscaled thumbnails), max 2 concurrent cover decoders, post-sync working set trim.
+   - All **9 platform providers** (installed + cloud), Desktop UI, Console Mode (XInput, CoreAudio COM volume, Spotify media, OSK), cover pipeline, updater, and DPAPI secret/token stores run natively in pure Go.
+2. **Ephemeral OAuth WebView2 (`bridge/OghAuthHost` -> `tools/auth/ogh-auth.exe`)**:
+   - Isolated child process invoked **only** during interactive Steam/Epic/Xbox/Battle.net sign-in; destroys `AuthProfile/{uuid}` and exits immediately (**0 MB resident**).
 
 ## Migration Phases
 
@@ -57,4 +53,18 @@
   - **4C (`internal/providers/ea/crypto.go`, `hwinfo_windows.go`, `cpuid_amd64.s`)**: Pure-Go EA Desktop `IS` decryption (`SHA-1` + `SHA3-256` + `AES-256-CBC`) using Win32 `GetVolumeInformationW`, SMBIOS `GetSystemFirmwareTable('RSMB')`, amd64 `CPUID`, and `cfgmgr32.dll` `CM_Get_Device_ID_ListW` (zero WMI, zero subprocesses).
   - **4D (Shadow A/B parity diff)**: Confirmed **532/532** exact game and ID parity between bridge-enabled scan and 100% pure-Go scan while cutting full 9-provider scan duration from **24.58 s** down to **5.66 s** (**4.3× faster**), **5.7 MB** working set, **1.2 MB** Go heap.
   - **4E**: Removed `bridge/OghCSharpBridge/` and `internal/bridge/`, updated `publish-go.ps1` and `.github/workflows/go-ci.yml` (0 .NET processes invoked during library scans).
-- **Phase 5 (Next — Remove `legendary.exe`)**: Implement native Go Epic OAuth2 + Assets/Catalog client with DPAPI token storage and one-time migration from `~/.config/legendary/user.json`.
+- **Phase 5 (Completed — `legendary.exe` eliminated)**: Replaced the external `legendary.exe` Python/PyInstaller CLI with a 100% pure-Go Epic Games OAuth2 + Windows Assets + Bulk Catalog client:
+  - **5A (`internal/storage/epic_tokens.go`)**: DPAPI-encrypted `%LocalAppData%\OpenGameHUB\epic\tokens.dat` store with one-time non-destructive migration from `~/.config/legendary/user.json`.
+  - **5B (`internal/providers/epic/cloud.go`)**: Direct `epicgames.com/id/login` OAuth2 (`authorization_code` + automatic `refresh_token` + session revocation on logout), `/launcher/api/public/assets/Windows?label=Live`, batched `/catalog/api/shared/namespace/{ns}/bulk/items` (concurrency 4, DLC/UE filtering, cover `keyImages` priority, stable `epic:legendary:<appName>` IDs).
+  - **5C (`library.Service`, `settings_view.go`, `OghAuthHost`)**: Wired native `EpicCloud`, removed `legendary.gl` from OAuth allowlists, and deleted `internal/providers/epic/legendary.go`.
+  - **5D**: Stopped bundling `tools/legendary.exe` in `publish-go.ps1` and verified all 15 Go test packages, C# build, and live benchmarks.
+
+## Summary: C# (.NET 8 / Avalonia) vs Pure Go (Gio)
+
+| Metric (Real 530+ game library) | C# (.NET 8 + Avalonia) | Go Rewrite (Phases 0–5 Complete) |
+|---|---|---|
+| Headless 9-provider full scan | 20.2 s · 305.4 MB WS · 59.2 MB heap | **5.7 s** · **5.5 MB WS** · **1.2 MB heap** |
+| Desktop UI idle Working Set | 170–280 MB | **3.3–9.1 MB** (11–12 MB Go heap) |
+| Console Mode Working Set | ~220+ MB | **3.2 MB** (10.2 MB Go heap) |
+| External runtime dependencies during scan | .NET 8 + GameLib.NET + GameFinder + `legendary.exe` | **None (100% pure Go)** |
+| Main executable size | Self-contained multi-DLL (~150+ MB) | **18.4 MB** single `OpenGameHUB.exe` |

@@ -41,10 +41,14 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $scFlag = if ($SelfContainedHelpers) { "true" } else { "false" }
 
-# Clean up any stale C# bridge output from pre-Phase 4 builds
+# Clean up any stale legacy helper outputs from pre-Phase 4/5 builds
 $legacyBridgeDir = Join-Path $OutputDir "tools\bridge"
 if (Test-Path -LiteralPath $legacyBridgeDir) {
     Remove-Item -LiteralPath $legacyBridgeDir -Recurse -Force
+}
+$legacyLegendary = Join-Path $OutputDir "tools\legendary.exe"
+if (Test-Path -LiteralPath $legacyLegendary) {
+    Remove-Item -LiteralPath $legacyLegendary -Force
 }
 
 Write-Host "Publishing ephemeral WebView2 auth host (tools/auth/ogh-auth.exe, self-contained=$scFlag)..." -ForegroundColor Cyan
@@ -52,11 +56,6 @@ dotnet publish bridge/OghAuthHost/OghAuthHost.csproj `
     -c Release -r win-x64 --self-contained $scFlag `
     -o (Join-Path $OutputDir "tools\auth")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$legendary = Join-Path $root "third-party\legendary\legendary.exe"
-if (Test-Path -LiteralPath $legendary) {
-    Copy-Item -LiteralPath $legendary -Destination (Join-Path $OutputDir "tools\legendary.exe") -Force
-}
 
 $exe = Get-Item (Join-Path $OutputDir "OpenGameHUB.exe")
 Write-Host ""
