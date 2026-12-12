@@ -8,20 +8,26 @@ import (
 
 	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/battlenet"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/ea"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/epic"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/gog"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/riot"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/rockstar"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/ubisoft"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/xbox"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 )
 
-// Service orchestrates cached library reads, multi-source refreshes (native Go + ephemeral C# bridge),
-// deduplication, persistence, and post-sync memory release.
+// Service orchestrates cached library reads, all 9 platform providers (native Go + ephemeral C# bridge),
+// deduplication, cover URL enrichment, persistence, and post-sync memory release.
 type Service struct {
 	DB        *storage.GameDatabase
 	Settings  *storage.SettingsService
 	Bridge    *bridge.Client
 	Legendary *epic.LegendaryClient
+	XboxCloud *xbox.CloudClient
 }
 
 type RefreshStats struct {
@@ -42,6 +48,7 @@ func NewService(db *storage.GameDatabase, settings *storage.SettingsService, bri
 		Settings:  settings,
 		Bridge:    bridgeClient,
 		Legendary: epic.NewLegendaryClient(),
+		XboxCloud: xbox.NewCloudClient(),
 	}
 }
 
@@ -69,7 +76,14 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 	var scanned []domain.UnifiedGame
 	failedCloud := make(map[domain.Platform]bool)
 
-	// 1. Ephemeral C# bridge for GameLib.NET & GameFinder.Xbox (exits immediately after returning JSON)
+	// 0. Preserve user-added Custom games across scans
+	for _, g := range existing {
+		if g.Platform == domain.PlatformCustom {
+			scanned = append(scanned, g)
+		}
+	}
+
+	// 1. Ephemeral C# bridge for GameLib.NET & GameFinder.Xbox (exits immediately after JSON)
 	if s.Bridge != nil && s.Bridge.IsAvailable() {
 		stats.BridgeUsed = true
 		if bridgeInstalled, err := s.Bridge.ScanInstalled(ctx); err == nil {
@@ -85,9 +99,11 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 	}
 
-	// 2. Native Go installed scanners (complementary + Phase 4 strangler replacements)
+	// 2. Native Go installed scanners across platforms
 	scanned = append(scanned, steam.ScanInstalled()...)
 	scanned = append(scanned, epic.ScanInstalledManifests()...)
+	scanned = append(scanned, ea.ScanInstalled()...)
+	scanned = append(scanned, battlenet.ScanInstalledFromRegistry()...)
 
 	gogDB := gog.DefaultDatabasePath()
 	gogClient := gog.FindGalaxyClientExecutable()
@@ -95,8 +111,10 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		scanned = append(scanned, gogInstalled...)
 	}
 
-	// 3. Cloud providers (each isolated so one failure never aborts refresh)
+	// 3. Cloud providers (all 9 platforms — each isolated so one failure never aborts sync)
 	curSettings := s.Settings.Current()
+
+	// 3.1 Steam cloud (Web API if configured, otherwise local VDF account/library)
 	var ownedSteam []steam.OwnedGame
 	if curSettings.IsSteamApiConfigured() {
 		if owned, err := steam.FetchOwnedGames(ctx, curSettings.SteamApiKey, curSettings.SteamId); err == nil {
@@ -127,8 +145,27 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 			failedCloud[domain.PlatformSteam] = true
 			stats.PlatformFailures = append(stats.PlatformFailures, "steam-cloud: "+err.Error())
 		}
+	} else {
+		for _, localApp := range steam.ReadLocalOwnedApps("") {
+			appID := strconv.Itoa(localApp.AppID)
+			g := domain.UnifiedGame{
+				Id:              "steam:" + appID,
+				Platform:        domain.PlatformSteam,
+				PlatformGameId:  appID,
+				Title:           "Steam App " + appID,
+				IsInstalled:     false,
+				PlaytimeMinutes: localApp.PlaytimeMinutes,
+				LastPlayed:      localApp.LastPlayed,
+				CatalogCoverUrl: steam.SteamCoverURL(appID),
+				LaunchSpec:      domain.ProtocolLaunch("steam://install/" + appID),
+			}
+			if !IsExcluded(g) {
+				scanned = append(scanned, g)
+			}
+		}
 	}
 
+	// 3.2 Epic cloud (legendary CLI — temporary until Phase 5 Go native Epic API)
 	if s.Legendary != nil && s.Legendary.IsAvailable() && s.Legendary.HasStoredCredentials() {
 		if epicCloud, err := s.Legendary.ListCloudGames(ctx, scanned); err == nil {
 			scanned = append(scanned, epicCloud...)
@@ -138,6 +175,7 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 	}
 
+	// 3.3 GOG cloud (galaxy-2.0.db)
 	if gogCloud, err := gog.ScanCloudFromDB(gogDB); err == nil {
 		scanned = append(scanned, gogCloud...)
 	} else {
@@ -145,10 +183,45 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		stats.PlatformFailures = append(stats.PlatformFailures, "gog-cloud: "+err.Error())
 	}
 
+	// 3.4 Ubisoft cloud (configurations protobuf + YAML)
+	if ubiCloud, err := ubisoft.ScanCloudGames(scanned); err == nil {
+		scanned = append(scanned, ubiCloud...)
+	} else {
+		failedCloud[domain.PlatformUbisoft] = true
+		stats.PlatformFailures = append(stats.PlatformFailures, "ubisoft-cloud: "+err.Error())
+	}
+
+	// 3.5 EA cloud (ephemeral bridge GameFinder decrypt + EA log fallback)
+	if eaCloud, err := ea.ScanCloudGames(ctx, s.Bridge, scanned); err == nil {
+		scanned = append(scanned, eaCloud...)
+	} else {
+		failedCloud[domain.PlatformEa] = true
+		stats.PlatformFailures = append(stats.PlatformFailures, "ea-cloud: "+err.Error())
+	}
+
+	// 3.6 Riot cloud (known products + ProgramData Metadata)
+	scanned = append(scanned, riot.ScanCloudGames(scanned)...)
+
+	// 3.7 Rockstar cloud (AES titles.dat)
+	scanned = append(scanned, rockstar.ScanCloudGames(scanned)...)
+
+	// 3.8 Battle.net cloud (product.db protobuf + account cache)
+	scanned = append(scanned, battlenet.ScanCloudGames(scanned)...)
+
+	// 3.9 Xbox / Game Pass cloud (SIGL + DisplayCatalog + DPAPI tokens)
+	if s.XboxCloud != nil && s.XboxCloud.IsAuthenticated() {
+		if xboxCloud, err := s.XboxCloud.ScanCloudGames(ctx, scanned); err == nil {
+			scanned = append(scanned, xboxCloud...)
+		} else {
+			failedCloud[domain.PlatformGamePass] = true
+			stats.PlatformFailures = append(stats.PlatformFailures, "xbox-cloud: "+err.Error())
+		}
+	}
+
 	// 4. Preserve cached cloud entries for providers that failed during this refresh
 	scanned = PreserveCatalogEntriesForFailedProviders(scanned, existing, failedCloud)
 
-	// 5. Deduplicate + enrich Steam playtime onto installed entries
+	// 5. Deduplicate + enrich Steam playtime + enrich platform catalog cover URLs
 	merged := Deduplicate(scanned)
 	if len(ownedSteam) > 0 {
 		playtimeByApp := make(map[string]steam.OwnedGame, len(ownedSteam))
@@ -170,6 +243,17 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 	}
 
+	// Enrich catalog cover URLs across platforms (used by MetadataService in Block 1D)
+	for i := range merged {
+		if merged[i].Platform == domain.PlatformSteam && merged[i].CatalogCoverUrl == "" && merged[i].PlatformGameId != "" {
+			merged[i].CatalogCoverUrl = steam.SteamCoverURL(merged[i].PlatformGameId)
+		}
+	}
+	ubisoft.EnrichCatalogCoverURLs(merged)
+	riot.EnrichCatalogCoverURLs(merged)
+	rockstar.EnrichCatalogCoverURLs(merged)
+	battlenet.EnrichCatalogCoverURLs(merged)
+
 	// 6. Persist to SQLite and aggressively release transient memory back to OS
 	if len(merged) > 0 {
 		if err := s.DB.SyncScannedGames(merged, NormalizeTitle); err != nil {
@@ -179,9 +263,22 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 	s.DB.ReleaseUnusedMemory()
 	debug.FreeOSMemory()
 
+	// Preserve transient CatalogCoverUrl onto reloaded DB entries so cover enrichment can download them immediately
+	coverURLByID := make(map[string]string, len(merged))
+	for _, g := range merged {
+		if g.CatalogCoverUrl != "" {
+			coverURLByID[g.Id] = g.CatalogCoverUrl
+		}
+	}
+
 	finalGames, err := s.DB.GetAllGames()
 	if err != nil {
 		return nil, stats, err
+	}
+	for i := range finalGames {
+		if u, ok := coverURLByID[finalGames[i].Id]; ok {
+			finalGames[i].CatalogCoverUrl = u
+		}
 	}
 
 	stats.TotalGames = len(finalGames)
