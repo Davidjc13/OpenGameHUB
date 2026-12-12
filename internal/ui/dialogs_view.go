@@ -129,6 +129,9 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 				a.settingsStatus = "Could not detect local Steam loginusers.vdf"
 			}
 		}
+		if a.btnSteamBrowserAuth.Clicked(gtx) {
+			a.runInteractiveOAuthAsync(w, "steam")
+		}
 		if a.btnTestSaveSteam.Clicked(gtx) {
 			apiKey := strings.TrimSpace(a.steamKeyEd.Text())
 			steamID := strings.TrimSpace(a.steamIDEd.Text())
@@ -304,10 +307,18 @@ func (a *App) layoutSteamSetupModal(gtx layout.Context) layout.Dimensions {
 	status := a.settingsStatus
 	a.mu.Unlock()
 
-	return a.layoutModalFrame(gtx, 480, 340, i18n.T("SteamWebApi"), func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 500, 360, i18n.T("SteamWebApi"), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.settingActionBtn(gtx, &a.btnDetectSteamLocal, "Detect local Steam account")
+				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingActionBtn(gtx, &a.btnDetectSteamLocal, "Detect local Steam")
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingActionBtn(gtx, &a.btnSteamBrowserAuth, "Sign in with Browser")
+					}),
+				)
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {

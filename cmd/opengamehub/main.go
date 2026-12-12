@@ -9,6 +9,7 @@ import (
 
 	"gioui.org/app"
 
+	"github.com/Davidjc13/OpenGameHUB/internal/auth"
 	"github.com/Davidjc13/OpenGameHUB/internal/bridge"
 	"github.com/Davidjc13/OpenGameHUB/internal/library"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
@@ -19,6 +20,9 @@ func main() {
 	// Aggressive low-memory profile for desktop launcher
 	debug.SetGCPercent(25)
 	debug.SetMemoryLimit(32 << 20)
+
+	// Remove any orphaned WebView2 AuthProfile directories left behind by a previous crash
+	auth.CleanupOrphanedProfiles()
 
 	dbPath := flag.String("db", "", "Path to library.db")
 	bridgePath := flag.String("bridge", "", "Optional path to ogh-bridge.exe")

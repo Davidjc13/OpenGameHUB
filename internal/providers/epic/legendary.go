@@ -54,6 +54,43 @@ func (c *LegendaryClient) HasStoredCredentials() bool {
 	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
+// RunAuthWithCode passes the captured Epic authorizationCode to legendary without logging it.
+func (c *LegendaryClient) RunAuthWithCode(ctx context.Context, code string) (accountID, displayName string, err error) {
+	if !c.IsAvailable() {
+		return "", "", fmt.Errorf("legendary.exe not available")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, c.ExePath, "auth", "--code", strings.TrimSpace(code))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", "", fmt.Errorf("legendary auth failed: %s", strings.TrimSpace(stderr.String()))
+	}
+	return c.ReadStoredUser()
+}
+
+func (c *LegendaryClient) ReadStoredUser() (accountID, displayName string, err error) {
+	cfgDir := os.Getenv("LEGENDARY_CONFIG_PATH")
+	if strings.TrimSpace(cfgDir) == "" {
+		home, _ := os.UserHomeDir()
+		cfgDir = filepath.Join(home, ".config", "legendary")
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "user.json"))
+	if err != nil {
+		return "", "", err
+	}
+	var doc struct {
+		AccountID   string `json:"account_id"`
+		DisplayName string `json:"displayName"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", "", err
+	}
+	return doc.AccountID, doc.DisplayName, nil
+}
+
 func (c *LegendaryClient) ListCloudGames(ctx context.Context, installed []domain.UnifiedGame) ([]domain.UnifiedGame, error) {
 	if !c.IsAvailable() || !c.HasStoredCredentials() {
 		return nil, nil

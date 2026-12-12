@@ -174,6 +174,7 @@ type App struct {
 	btnOpenSteamWiz       widget.Clickable
 	btnDisconnectSteam    widget.Clickable
 	btnDetectSteamLocal   widget.Clickable
+	btnSteamBrowserAuth   widget.Clickable
 	btnTestSaveSteam      widget.Clickable
 	btnConnectEpic        widget.Clickable
 	btnDisconnectEpic     widget.Clickable

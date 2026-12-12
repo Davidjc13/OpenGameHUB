@@ -17,9 +17,11 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
+	"github.com/Davidjc13/OpenGameHUB/internal/auth"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/xbox"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 	"github.com/Davidjc13/OpenGameHUB/internal/updates"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
@@ -563,19 +565,96 @@ func (a *App) layoutModalFrame(gtx layout.Context, maxW, maxH unit.Dp, title str
 }
 
 func (a *App) runInteractiveOAuthAsync(w *app.Window, provider string) {
-	// Wired to isolated ephemeral ogh-auth.exe in Block 2D; system-browser fallback until found.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	var status string
 	switch provider {
-	case "steam":
-		_ = winapi.ShellExecuteOpen("https://steamcommunity.com/dev/apikey")
 	case "xbox":
-		_ = winapi.ShellExecuteOpen("https://login.live.com")
+		sess, err := xbox.CreateOAuthSession()
+		if err != nil {
+			status = "Xbox OAuth init error: " + err.Error()
+			break
+		}
+		res, err := auth.RunIsolatedAuth(ctx, "xbox", sess.AuthorizeURL, sess.State, "Sign in — Xbox")
+		if err != nil {
+			_ = winapi.ShellExecuteOpen(sess.AuthorizeURL)
+			status = "Opened Xbox login in system browser (" + err.Error() + ")"
+			break
+		}
+		if res.Cancelled {
+			status = "Xbox sign-in cancelled"
+			break
+		}
+		gtg, err := a.svc.XboxCloud.CompleteLogin(ctx, res.Code, sess.CodeVerifier)
+		if err != nil {
+			status = "Xbox token exchange failed: " + err.Error()
+			break
+		}
+		a.mu.Lock()
+		a.settingsDraft.XboxGamertag = gtg
+		if a.svc.Settings != nil {
+			_ = a.svc.Settings.Save(a.settingsDraft)
+		}
+		a.mu.Unlock()
+		status = "Xbox connected (" + gtg + ")"
+
 	case "epic":
-		_ = winapi.ShellExecuteOpen("https://www.epicgames.com/id/login")
-	case "battlenet":
+		epicURL := "https://legendary.gl/epiclogin"
+		res, err := auth.RunIsolatedAuth(ctx, "epic", epicURL, "", "Sign in — Epic Games")
+		if err != nil {
+			_ = winapi.ShellExecuteOpen(epicURL)
+			status = "Opened Epic login in system browser (" + err.Error() + ")"
+			break
+		}
+		if res.Cancelled {
+			status = "Epic sign-in cancelled"
+			break
+		}
+		accID, disp, err := a.svc.Legendary.RunAuthWithCode(ctx, res.Code)
+		if err != nil {
+			status = "Epic auth failed: " + err.Error()
+			break
+		}
+		a.mu.Lock()
+		a.settingsDraft.EpicAccountId = accID
+		a.settingsDraft.EpicDisplayName = disp
+		if a.svc.Settings != nil {
+			_ = a.svc.Settings.Save(a.settingsDraft)
+		}
+		a.mu.Unlock()
+		status = "Epic connected (" + disp + ")"
+
+	case "steam":
+		steamURL := "https://steamcommunity.com/dev/apikey"
+		res, err := auth.RunIsolatedAuth(ctx, "steam", steamURL, "", "Sign in — Steam")
+		if err != nil {
+			_ = winapi.ShellExecuteOpen(steamURL)
+			status = "Opened Steam API key page in browser"
+			break
+		}
+		if res.Cancelled {
+			status = "Steam sign-in cancelled"
+			break
+		}
+		a.mu.Lock()
+		a.settingsDraft.SteamId = res.SteamID
+		a.settingsDraft.SteamApiKey = res.SteamApiKey
+		a.steamIDEd.SetText(res.SteamID)
+		a.steamKeyEd.SetText(res.SteamApiKey)
+		if a.svc.Settings != nil {
+			_ = a.svc.Settings.Save(a.settingsDraft)
+		}
+		a.mu.Unlock()
+		status = "Steam Web API connected (" + res.SteamID + ")"
+
+	default:
 		_ = winapi.ShellExecuteOpen("https://account.battle.net/games")
+		status = fmt.Sprintf("Opened %s sign-in flow", provider)
 	}
+
 	a.mu.Lock()
-	a.settingsStatus = fmt.Sprintf("Opened %s sign-in flow", provider)
+	a.settingsStatus = status
 	a.mu.Unlock()
 	w.Invalidate()
 }
