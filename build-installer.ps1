@@ -3,7 +3,8 @@ param(
     [switch]$SkipWingetInstall,
     [ValidateSet("All", "Publish", "Inno", "Checksum")]
     [string]$Stage = "All",
-    [switch]$SkipSign
+    [switch]$SkipSign,
+    [switch]$UseGo
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,30 +70,39 @@ if ($Stage -eq "All" -or $Stage -eq "Publish") {
         Write-Host "Could not download legendary.exe (offline build will download it on first run)." -ForegroundColor Yellow
     }
 
-    Write-Host "Publishing OpenGameHUB (Release, win-x64, self-contained)..." -ForegroundColor Cyan
-    $publishArgs = @(
-        "publish", "OpenGameHUB.csproj",
-        "-c", "Release",
-        "-r", "win-x64",
-        "--self-contained", "true",
-        "-p:PublishSingleFile=false",
-        "-o", "./publish/win-x64-release"
-    )
-    if ($AppVersion) {
-        $publishArgs += "-p:InformationalVersion=$AppVersion"
-        if ($AppVersion -match '(\d+\.\d+\.\d+)') {
-            $semver = $Matches[1]
-            $publishArgs += "-p:Version=$semver"
-            $publishArgs += "-p:AssemblyVersion=$semver.0"
-            $publishArgs += "-p:FileVersion=$semver.0"
+    if ($UseGo) {
+        $goVersion = if ($AppVersion) { $AppVersion } else { "dev" }
+        & (Join-Path $root "publish-go.ps1") -AppVersion $goVersion -OutputDir (Join-Path $root "publish\win-x64-go")
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $appExe = Join-Path $root "publish\win-x64-go\OpenGameHUB.exe"
+        Invoke-AuthenticodeSign -Files @($appExe)
+    } else {
+        Write-Host "Publishing OpenGameHUB (Release, win-x64, self-contained)..." -ForegroundColor Cyan
+        $publishArgs = @(
+            "publish", "OpenGameHUB.csproj",
+            "-c", "Release",
+            "-r", "win-x64",
+            "--self-contained", "true",
+            "-p:PublishSingleFile=false",
+            "-o", "./publish/win-x64-release"
+        )
+        if ($AppVersion) {
+            $publishArgs += "-p:InformationalVersion=$AppVersion"
+            if ($AppVersion -match '(\d+\.\d+\.\d+)') {
+                $semver = $Matches[1]
+                $publishArgs += "-p:Version=$semver"
+                $publishArgs += "-p:AssemblyVersion=$semver.0"
+                $publishArgs += "-p:FileVersion=$semver.0"
+            }
         }
+        dotnet @publishArgs
+
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $appExe = Join-Path $root "publish\win-x64-release\OpenGameHUB.exe"
+        Invoke-AuthenticodeSign -Files @($appExe)
     }
-    dotnet @publishArgs
-
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    $appExe = Join-Path $root "publish\win-x64-release\OpenGameHUB.exe"
-    Invoke-AuthenticodeSign -Files @($appExe)
 }
 
 if ($Stage -eq "Publish") {
@@ -124,11 +134,14 @@ if (-not $iscc) {
     Write-Error "Inno Setup compiler (ISCC.exe) not found. Install from https://jrsoftware.org/isinfo.php"
 }
 
-$isccArgs = if ($AppVersion) {
-    @("/DMyAppVersion=$AppVersion", ".\installer\OpenGameHUB.iss")
-} else {
-    @(".\installer\OpenGameHUB.iss")
+$isccArgs = @()
+if ($AppVersion) {
+    $isccArgs += "/DMyAppVersion=$AppVersion"
 }
+if ($UseGo) {
+    $isccArgs += "/DMySourceDir=..\publish\win-x64-go"
+}
+$isccArgs += ".\installer\OpenGameHUB.iss"
 
 Write-Host "Building installer with Inno Setup..." -ForegroundColor Cyan
 if ($AppVersion) {

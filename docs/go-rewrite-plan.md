@@ -30,7 +30,19 @@
     - Go heap alloc: **0.5 MB → 1.5 MB** (vs 0.8 → **59.2 MB** in C# `tools/Diag`)
     - Covers resolved/available: **531 / 532** (52/52 Steam, 5/5 Riot, 474/474 Game Pass)
     - UI profiling fix: switching Gio to `text.NoSystemFonts()` + cached `paint.ImageOp` cut live Go UI heap in half (34 MB → 17 MB) and eliminated per-frame D3D11 texture allocations.
-- **Phase 2 (Next)**: Full Desktop UI in Gio (Grid/List, Sidebar collections, Settings, onboarding, `en`/`es` i18n, custom covers, updater) + isolated `ogh-auth` WebView2 helper + Inno Setup packaging + further D3D11/software GPU memory profiling.
-- **Phase 3**: Console Mode (fullscreen gamepad UI, XInput, CoreAudio volume, Discord IPC, OSK, SMTC/Discord toast integration).
+- **Phase 2 (Completed)**: Full Desktop UI in pure Go + Gio (`cmd/opengamehub`):
+  - **2A (i18n, Themes, Hotkeys, Native Dialogs)**: Full `en`/`es` catalog (`internal/i18n`, 453 keys from `.resx`), Dark / Light / System themes (`internal/ui/theme.go`), font scale (`Small`/`Medium`/`Large`), keyboard hotkeys (`F5`, `Ctrl+F`, `Ctrl+,`, `Esc`, `←`/`→`), Win32 `GetOpenFileNameW`/`GetSaveFileNameW`/`MessageBoxW` dialogs (`internal/winapi/dialogs_windows.go`), and full SQLite CRUD for collections/custom covers.
+  - **2B (MainWindow, Grid/List, Collections, Detail Drawer)**: Responsive paginated Grid and List views, card size controls, sidebar with All/Favorites/Installed/Platforms/Collections, search + 6 sort modes, multi-store game grouping, right-side detail drawer (Launch, Choose Store, Favorite, Collections, Open Folder, Change/Reset Custom Cover, Delete Custom Game), playtime tracking + Discord IPC presence, and update banner.
+  - **2C (Settings & Modals)**: Complete Settings modal (Language, Theme, Cover Quality, Font Scale, Startup Refresh, Page Slide, Steam/Epic/Xbox/Battle.net connections, IGDB/SteamGridDB/Discord credentials, Update check, Export/Import Preferences JSON, Open Logs, Dev tools), plus Add Custom Game (Win32 picker + Windows Uninstall Registry scanner), Collection Create/Rename, Store Choice, Steam Setup wizard, and Onboarding banner.
+  - **2D (Isolated Ephemeral WebView2 Auth Host)**: Standalone `bridge/OghAuthHost` (`ogh-auth.exe`) enforcing `auth-browser-security.md` (disposable `AuthProfile/{guid}` wiped on exit + startup orphan cleanup, HTTPS + DNS-label right-to-left allowlist, no script injection, 1 MiB response cap), wired into Go for Steam, Epic (`legendary auth --code`), Xbox (Live OAuth PKCE → XBL → XSTS → DPAPI), and Battle.net — **0 MB** WebView2 resident overhead after sign-in.
+  - **2E (Runtime Hardening & Windows Integration)**: Secret-sanitized rotating file logger (`%LocalAppData%\OpenGameHUB\logs\app.log`), global `recover()` crash handler, verified SHA-256 silent Inno Setup in-app updater, and pure-Go COFF `.syso` resource generator (`scripts/gen-winres`) embedding `Assets/app.ico` + `app.manifest`.
+  - **2F (Packaging & CI)**: `publish-go.ps1`, `-UseGo` flag in `build-installer.ps1` + parameterized `installer/OpenGameHUB.iss`, and `.github/workflows/go-ci.yml`.
+  - **Measured Phase 2 Desktop GUI benchmark (`publish/win-x64-go/OpenGameHUB.exe`, 530 real games, `-bench-seconds 5`)**:
+    - Binary size (`OpenGameHUB.exe`): **18.2 MB** (`-trimpath -ldflags="-s -w -H=windowsgui"`)
+    - Working Set (post-sync/idle): **5.6 MB**
+    - Go Heap Alloc: **11.5 MB**
+    - Goroutines: **6**
+    - Private Bytes: **173.2 MB** (mostly Windows Direct3D11 GPU driver reservation)
+- **Phase 3 (Next)**: Console Mode (fullscreen gamepad UI, XInput, CoreAudio volume, Discord IPC, OSK, SMTC/Discord toast integration).
 - **Phase 4 (Remove C# entirely)**: Replace `GameFinder.Xbox` (`.GamingRoot` scanner), remaining `GameLib.NET` launchers (Ubisoft/Rockstar registry + existing native scanners), and `GameFinder.EADesktop` (Go WMI/SMBIOS hardware fingerprint + `crypto/aes`). Validate 1:1 parity via `ogh-diag -diff`, then delete `bridge/OghCSharpBridge`.
 - **Phase 5 (Remove `legendary.exe`)**: Implement native Go Epic OAuth2 + Assets/Catalog client with DPAPI token storage and one-time migration from `~/.config/legendary/user.json`.

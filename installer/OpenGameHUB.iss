@@ -2,6 +2,9 @@
 #ifndef MyAppVersion
 #define MyAppVersion "dev"
 #endif
+#ifndef MySourceDir
+#define MySourceDir "..\publish\win-x64-release"
+#endif
 #define MyAppPublisher "OpenGameHUB"
 #define MyAppExeName "OpenGameHUB.exe"
 #define MyAppUrl "https://github.com/Davidjc13/OpenGameHUB"
@@ -37,7 +40,7 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\publish\win-x64-release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

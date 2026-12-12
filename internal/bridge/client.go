@@ -148,6 +148,7 @@ func FindBridgeExecutable() string {
 		candidates = append(candidates,
 			filepath.Join(dir, "ogh-bridge.exe"),
 			filepath.Join(dir, "tools", "ogh-bridge.exe"),
+			filepath.Join(dir, "tools", "bridge", "ogh-bridge.exe"),
 		)
 	}
 	if cwd, err := os.Getwd(); err == nil {
