@@ -212,17 +212,21 @@ func ParseInstallerDataXML(raw []byte) (title, contentID string) {
 	return title, contentID
 }
 
-// ScanCloudGames decrypts EA's InstallInfo via the ephemeral C# bridge (GameFinder.EA),
-// falling back to EA Desktop logs if decryption fails.
+// ScanCloudGames decrypts EA's InstallInfo natively in pure Go (hardware fingerprint + SHA3-256 + AES-256-CBC),
+// falling back to the legacy bridge (if supplied) and EA Desktop logs if decryption fails.
 func ScanCloudGames(ctx context.Context, bridgeClient *bridge.Client, installed []domain.UnifiedGame) ([]domain.UnifiedGame, error) {
 	if FindEaDesktopExecutable() == "" {
 		return nil, nil
 	}
 
 	var entries []CatalogEntry
-	if isPath := GetInstallInfoPath(); isPath != "" && bridgeClient != nil && bridgeClient.IsAvailable() {
-		if plaintext, err := bridgeClient.DecryptEaInstallInfo(ctx, isPath); err == nil {
+	if isPath := GetInstallInfoPath(); isPath != "" {
+		if plaintext, err := DecryptInstallInfoFileNative(isPath); err == nil {
 			entries = ParseInstallInfoJSON(plaintext)
+		} else if bridgeClient != nil && bridgeClient.IsAvailable() {
+			if plaintext, err := bridgeClient.DecryptEaInstallInfo(ctx, isPath); err == nil {
+				entries = ParseInstallInfoJSON(plaintext)
+			}
 		}
 	}
 	if len(entries) == 0 {
