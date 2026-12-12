@@ -135,6 +135,7 @@ type App struct {
 	customTitleEd    widget.Editor
 	customExeEd      widget.Editor
 	installedProgs   []library.InstalledProgram
+	storeChoiceTitle string
 	storeChoiceGames []domain.UnifiedGame
 	onboardingStep   string
 
@@ -526,7 +527,7 @@ func (a *App) handleKeyEvents(gtx layout.Context, w *app.Window) {
 		case HotkeyLaunchSelected:
 			if sel := a.selectedGameLocked(); sel != nil {
 				gameCopy := *sel
-				a.launchGameFromUI(w, gameCopy)
+				a.requestLaunchOrInstallLocked(w, gameCopy)
 			}
 		}
 		a.mu.Unlock()
@@ -734,7 +735,7 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 		g := renderGames[i]
 		if i < len(a.cardPlayClicks) && a.cardPlayClicks[i].Clicked(gtx) {
 			a.selectedGameID = g.Id
-			a.launchGameFromUI(w, g)
+			a.requestLaunchOrInstallLocked(w, g)
 			continue
 		}
 		if i < len(a.cardFavClicks) && a.cardFavClicks[i].Clicked(gtx) {
@@ -752,7 +753,7 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 			if a.lastCardClickID == g.Id && now.Sub(a.lastCardClickAt) <= 400*time.Millisecond {
 				a.lastCardClickID = ""
 				a.selectedGameID = g.Id
-				a.launchGameFromUI(w, g)
+				a.requestLaunchOrInstallLocked(w, g)
 			} else {
 				a.lastCardClickID = g.Id
 				a.lastCardClickAt = now
@@ -768,15 +769,23 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	if sel := a.selectedGameLocked(); sel != nil {
 		selCopy := *sel
 		if a.btnLaunch.Clicked(gtx) {
-			a.launchGameFromUI(w, selCopy)
+			a.requestLaunchOrInstallLocked(w, selCopy)
 		}
 		if a.btnToggleFav.Clicked(gtx) {
 			a.toggleFavoriteLocked(selCopy)
 		}
 		if a.btnChooseStore.Clicked(gtx) && len(selCopy.AlternateListings) > 0 {
+			seen := map[domain.Platform]bool{selCopy.Platform: true}
 			choices := make([]domain.UnifiedGame, 0, len(selCopy.AlternateListings)+1)
 			choices = append(choices, selCopy)
-			choices = append(choices, selCopy.AlternateListings...)
+			for _, alt := range selCopy.AlternateListings {
+				if seen[alt.Platform] {
+					continue
+				}
+				seen[alt.Platform] = true
+				choices = append(choices, alt)
+			}
+			a.storeChoiceTitle = selCopy.Title
 			a.storeChoiceGames = choices
 			a.activeModal = modalStoreChoice
 		}
@@ -852,6 +861,44 @@ func (a *App) toggleFavoriteLocked(sel domain.UnifiedGame) {
 		}
 		a.rebuildGroupedAndFilterLocked()
 	}
+}
+
+// uninstalledInstallTargets returns every distinct uninstalled store listing for game
+// (matching Avalonia's GameItemViewModel.GetUninstalledInstallTargets, deduplicated by platform).
+func uninstalledInstallTargets(game domain.UnifiedGame) []domain.UnifiedGame {
+	seen := make(map[domain.Platform]bool)
+	var targets []domain.UnifiedGame
+	if !game.IsInstalled {
+		targets = append(targets, game)
+		seen[game.Platform] = true
+	}
+	for _, alt := range game.AlternateListings {
+		if alt.IsInstalled || seen[alt.Platform] {
+			continue
+		}
+		seen[alt.Platform] = true
+		targets = append(targets, alt)
+	}
+	return targets
+}
+
+func (a *App) requestLaunchOrInstallLocked(w *app.Window, game domain.UnifiedGame) {
+	if game.IsInstalled {
+		a.launchGameFromUI(w, game)
+		return
+	}
+	targets := uninstalledInstallTargets(game)
+	if len(targets) > 1 {
+		a.storeChoiceTitle = game.Title
+		a.storeChoiceGames = targets
+		a.activeModal = modalStoreChoice
+		return
+	}
+	if len(targets) == 1 {
+		a.launchGameFromUI(w, targets[0])
+		return
+	}
+	a.launchGameFromUI(w, game)
 }
 
 func (a *App) launchGameFromUI(w *app.Window, game domain.UnifiedGame) {
@@ -1670,7 +1717,7 @@ func (a *App) layoutSidebar(gtx layout.Context, floating bool) layout.Dimensions
 										return lbl.Layout(gtx)
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return a.avaloniaStyledBtn(gtx, &a.btnNewCol, "+", color.NRGBA{}, a.pal.Border, a.pal.Text, font.SemiBold, layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2), Left: unit.Dp(9), Right: unit.Dp(9)}, unit.Dp(RadiusButton), false)
+										return a.avaloniaSquareTextBtn(gtx, &a.btnNewCol, "+", color.NRGBA{}, a.pal.Border, a.pal.Text, unit.Dp(28))
 									}),
 								)
 							})
@@ -1790,7 +1837,7 @@ func (a *App) layoutCardSizePopover(gtx layout.Context, cardSize float64) layout
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.avaloniaStyledBtn(gtx, &a.btnCardSmaller, "-", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, font.Bold, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}, unit.Dp(RadiusButton), false)
+								return a.avaloniaSquareTextBtn(gtx, &a.btnCardSmaller, "-", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, unit.Dp(30))
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -1800,7 +1847,7 @@ func (a *App) layoutCardSizePopover(gtx layout.Context, cardSize float64) layout
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.avaloniaStyledBtn(gtx, &a.btnCardLarger, "+", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, font.Bold, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}, unit.Dp(RadiusButton), false)
+								return a.avaloniaSquareTextBtn(gtx, &a.btnCardLarger, "+", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, unit.Dp(30))
 							}),
 						)
 					}),

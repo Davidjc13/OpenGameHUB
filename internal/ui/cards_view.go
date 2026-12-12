@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"sort"
 	"strings"
 
 	"gioui.org/app"
@@ -84,6 +85,46 @@ func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.Unifi
 	return layout.Dimensions{Size: image.Pt(availW, availH)}
 }
 
+func distinctAlternatePlatforms(game domain.UnifiedGame) []domain.Platform {
+	if len(game.AlternateListings) == 0 {
+		return nil
+	}
+	seen := map[domain.Platform]bool{game.Platform: true}
+	var others []domain.Platform
+	for _, alt := range game.AlternateListings {
+		if seen[alt.Platform] {
+			continue
+		}
+		seen[alt.Platform] = true
+		others = append(others, alt.Platform)
+	}
+	sort.Slice(others, func(i, j int) bool {
+		return strings.ToLower(others[i].Label()) < strings.ToLower(others[j].Label())
+	})
+	return others
+}
+
+// alsoOnBadgeLabel formats deduplicated secondary platforms matching Avalonia AlsoOnLabel.
+// When compact is true (grid cards), 1 alternate renders as "+Game Pass" and 2+ render as "+N".
+// When compact is false (list cards / detail drawer), all distinct labels render as "+Epic, Game Pass".
+func alsoOnBadgeLabel(game domain.UnifiedGame, compact bool) string {
+	others := distinctAlternatePlatforms(game)
+	if len(others) == 0 {
+		return ""
+	}
+	if compact {
+		if len(others) == 1 {
+			return "+" + others[0].Label()
+		}
+		return fmt.Sprintf("+%d", len(others))
+	}
+	names := make([]string, len(others))
+	for i, p := range others {
+		names[i] = p.Label()
+	}
+	return "+" + strings.Join(names, ", ")
+}
+
 // layoutGameGridCard implements Controls/GameGridCard.axaml 1:1:
 // full-bleed rounded poster (Radius 14), non-installed dim overlay, top-left favorite star pill,
 // bottom 124dp gradient scrim with colored platform badge + alternate store badge + 2-line white title,
@@ -110,7 +151,9 @@ func (a *App) layoutGameGridCard(
 	return layout.Stack{}.Layout(gtx,
 		// Base hit layer + poster visual
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints = layout.Exact(image.Pt(cardW, cardH))
 			return cardClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints = layout.Exact(image.Pt(cardW, cardH))
 				st := rr.Push(gtx.Ops)
 
 				// Cover background + cover image or platform placeholder
@@ -148,7 +191,8 @@ func (a *App) layoutGameGridCard(
 					{Offset: 1.0, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xF2}},
 				})
 
-				// Bottom badges + title
+				// Anchor bottom badges + title to bottom-left and favorite star to top-left on EVERY card.
+				gtx.Constraints = layout.Exact(image.Pt(cardW, cardH))
 				layout.SW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -159,11 +203,11 @@ func (a *App) layoutGameGridCard(
 											return a.avaloniaBadge(gtx, PlatformColor(game.Platform), a.pal.TextOnCover, game.Platform.Label())
 										}),
 									}
-									if len(game.AlternateListings) > 0 {
+									if alsoOn := alsoOnBadgeLabel(game, true); alsoOn != "" {
 										badges = append(badges,
 											layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return a.avaloniaBadge(gtx, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xCC}, a.pal.TextOnCover, fmt.Sprintf("+%d", len(game.AlternateListings)))
+												return a.avaloniaBadge(gtx, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xCC}, a.pal.TextOnCover, alsoOn)
 											}),
 										)
 									}
@@ -184,6 +228,7 @@ func (a *App) layoutGameGridCard(
 
 				// Top-left favorite mark (gold star on translucent dark pill)
 				if game.IsFavorite {
+					gtx.Constraints = layout.Exact(image.Pt(cardW, cardH))
 					layout.NW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Top: unit.Dp(8), Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							sz := gtx.Dp(28)
@@ -358,15 +403,11 @@ func (a *App) layoutGameListCard(gtx layout.Context, w *app.Window, game domain.
 											return a.avaloniaBadge(gtx, PlatformColor(game.Platform), a.pal.TextOnCover, game.Platform.Label())
 										}),
 									}
-									if len(game.AlternateListings) > 0 {
-										var names []string
-										for _, alt := range game.AlternateListings {
-											names = append(names, alt.Platform.Label())
-										}
+									if alsoOn := alsoOnBadgeLabel(game, false); alsoOn != "" {
 										badges = append(badges,
 											layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, "+"+strings.Join(names, ", "))
+												return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, alsoOn)
 											}),
 										)
 									}

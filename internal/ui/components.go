@@ -125,6 +125,22 @@ func (a *App) avaloniaQuietBtn(gtx layout.Context, click *widget.Clickable, labe
 	return a.avaloniaStyledBtn(gtx, click, label, bg, color.NRGBA{}, textCol, font.Normal, layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(10), Right: unit.Dp(10)}, unit.Dp(RadiusButton), true)
 }
 
+func clampCornerRadius(r, w, h int) int {
+	if r < 0 {
+		return 0
+	}
+	if maxR := w / 2; r > maxR {
+		r = maxR
+	}
+	if maxR := h / 2; r > maxR {
+		r = maxR
+	}
+	if r < 0 {
+		return 0
+	}
+	return r
+}
+
 func (a *App) avaloniaStyledBtn(
 	gtx layout.Context,
 	click *widget.Clickable,
@@ -136,30 +152,33 @@ func (a *App) avaloniaStyledBtn(
 	alignLeft bool,
 ) layout.Dimensions {
 	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		macro := op.Record(gtx.Ops)
-		dims := inset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		innerGtx := gtx
+		innerGtx.Constraints.Min = image.Point{}
+		macro := op.Record(innerGtx.Ops)
+		dims := inset.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Body2(a.theme, label)
 			lbl.Color = fg
 			lbl.Font.Weight = weight
 			lbl.TextSize = ScaledSp(13, a.fontScale)
 			lbl.MaxLines = 1
-			if alignLeft {
-				return lbl.Layout(gtx)
-			}
-			return layout.Center.Layout(gtx, lbl.Layout)
+			return lbl.Layout(gtx)
 		})
 		call := macro.Stop()
 
+		origW := dims.Size.X
 		origH := dims.Size.Y
 		minH := gtx.Dp(36)
 		if dims.Size.Y < minH {
 			dims.Size.Y = minH
 		}
+		if gtx.Constraints.Min.X > dims.Size.X {
+			dims.Size.X = gtx.Constraints.Min.X
+		}
 		if alignLeft && gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
 			dims.Size.X = gtx.Constraints.Max.X
 		}
 
-		r := gtx.Dp(radius)
+		r := clampCornerRadius(gtx.Dp(radius), dims.Size.X, dims.Size.Y)
 		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
 		if bg.A > 0 {
 			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
@@ -168,9 +187,16 @@ func (a *App) avaloniaStyledBtn(
 			paint.FillShape(gtx.Ops, border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
 		}
 
+		offX := 0
+		if !alignLeft && dims.Size.X > origW {
+			offX = (dims.Size.X - origW) / 2
+		}
 		offY := (dims.Size.Y - origH) / 2
-		if offY > 0 {
-			st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+		if offY < 0 {
+			offY = 0
+		}
+		if offX > 0 || offY > 0 {
+			st := op.Offset(image.Pt(offX, offY)).Push(gtx.Ops)
 			call.Add(gtx.Ops)
 			st.Pop()
 		} else {
@@ -180,16 +206,46 @@ func (a *App) avaloniaStyledBtn(
 	})
 }
 
-// avaloniaIconBtn renders a crisp 36x36 icon button (matching Button.icon / Button.manage-icon in Controls.axaml).
-func (a *App) avaloniaIconBtn(gtx layout.Context, click *widget.Clickable, icon IconKind, bg, iconCol color.NRGBA, sizeDp unit.Dp) layout.Dimensions {
+// avaloniaSquareTextBtn renders an exact square text-glyph button (e.g. 28x28dp sidebar "+").
+func (a *App) avaloniaSquareTextBtn(gtx layout.Context, click *widget.Clickable, label string, bg, border, fg color.NRGBA, sizeDp unit.Dp) layout.Dimensions {
 	sz := gtx.Dp(sizeDp)
+	gtx.Constraints = layout.Exact(image.Pt(sz, sz))
 	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		gtx.Constraints = layout.Exact(image.Pt(sz, sz))
 		fill := bg
 		if click.Hovered() {
 			fill = a.pal.CardHover
 		}
-		r := gtx.Dp(RadiusButton)
+		r := clampCornerRadius(gtx.Dp(RadiusButton), sz, sz)
+		rr := clip.RRect{Rect: image.Rect(0, 0, sz, sz), NW: r, NE: r, SW: r, SE: r}
+		if fill.A > 0 {
+			paint.FillShape(gtx.Ops, fill, rr.Op(gtx.Ops))
+		}
+		if border.A > 0 {
+			paint.FillShape(gtx.Ops, border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+		}
+		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Body2(a.theme, label)
+			lbl.Color = fg
+			lbl.Font.Weight = font.SemiBold
+			lbl.TextSize = ScaledSp(14, a.fontScale)
+			lbl.MaxLines = 1
+			return lbl.Layout(gtx)
+		})
+	})
+}
+
+// avaloniaIconBtn renders a crisp square icon button (matching Button.icon / Button.manage-icon in Controls.axaml).
+func (a *App) avaloniaIconBtn(gtx layout.Context, click *widget.Clickable, icon IconKind, bg, iconCol color.NRGBA, sizeDp unit.Dp) layout.Dimensions {
+	sz := gtx.Dp(sizeDp)
+	gtx.Constraints = layout.Exact(image.Pt(sz, sz))
+	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints = layout.Exact(image.Pt(sz, sz))
+		fill := bg
+		if click.Hovered() {
+			fill = a.pal.CardHover
+		}
+		r := clampCornerRadius(gtx.Dp(RadiusButton), sz, sz)
 		if fill.A > 0 {
 			paint.FillShape(gtx.Ops, fill, clip.RRect{Rect: image.Rect(0, 0, sz, sz), NW: r, NE: r, SW: r, SE: r}.Op(gtx.Ops))
 		}

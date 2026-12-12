@@ -3,11 +3,16 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image"
 	"strings"
 	"time"
 
 	"gioui.org/app"
+	"gioui.org/font"
 	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget/material"
 
@@ -270,31 +275,102 @@ func (a *App) layoutAddCustomGameModal(gtx layout.Context) layout.Dimensions {
 func (a *App) layoutStoreChoiceModal(gtx layout.Context) layout.Dimensions {
 	a.mu.Lock()
 	choices := append([]domain.UnifiedGame(nil), a.storeChoiceGames...)
+	title := a.storeChoiceTitle
 	a.mu.Unlock()
+	if title == "" && len(choices) > 0 {
+		title = choices[0].Title
+	}
 
-	return a.layoutModalFrame(gtx, 440, 340, i18n.T("ChooseInstallStoreTitle"), func(gtx layout.Context) layout.Dimensions {
+	return a.layoutModalFrame(gtx, 460, 360, i18n.T("ChooseInstallStoreTitle"), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Body2(a.theme, i18n.T("ChooseInstallStoreMessage", title))
+				lbl.Color = a.pal.Muted
+				lbl.TextSize = ScaledSp(13, a.fontScale)
+				return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, lbl.Layout)
+			}),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return material.List(a.theme, &a.dialogList).Layout(gtx, len(choices), func(gtx layout.Context, i int) layout.Dimensions {
 					if i >= len(a.storeChoiceBtns) {
 						return layout.Dimensions{}
 					}
 					c := choices[i]
-					st := i18n.T("Install")
+					btn := &a.storeChoiceBtns[i]
+					actionLabel := i18n.T("Install")
+					statusLabel := i18n.T("NotInstalled")
 					if c.IsInstalled {
-						st = i18n.T("Play")
+						actionLabel = i18n.T("Play")
+						statusLabel = i18n.T("Installed")
 					}
-					return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return a.avaloniaSecondaryBtn(gtx, &a.storeChoiceBtns[i], fmt.Sprintf("%s  ·  %s", c.Platform.Label(), st))
+					return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							bg := a.pal.SurfaceAlt
+							if btn.Hovered() {
+								bg = a.pal.CardHover
+							}
+							innerGtx := gtx
+							innerGtx.Constraints.Min = image.Point{}
+							macro := op.Record(innerGtx.Ops)
+							dims := layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.avaloniaBadge(gtx, PlatformColor(c.Platform), a.pal.TextOnCover, c.Platform.Label())
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Caption(a.theme, statusLabel)
+										lbl.Color = a.pal.Muted
+										lbl.TextSize = ScaledSp(12, a.fontScale)
+										lbl.MaxLines = 1
+										return lbl.Layout(gtx)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Body2(a.theme, actionLabel)
+										lbl.Color = a.pal.Accent
+										lbl.Font.Weight = font.SemiBold
+										lbl.TextSize = ScaledSp(13, a.fontScale)
+										lbl.MaxLines = 1
+										return lbl.Layout(gtx)
+									}),
+								)
+							})
+							call := macro.Stop()
+
+							origH := dims.Size.Y
+							minH := gtx.Dp(44)
+							if dims.Size.Y < minH {
+								dims.Size.Y = minH
+							}
+							if gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
+								dims.Size.X = gtx.Constraints.Max.X
+							}
+
+							r := clampCornerRadius(gtx.Dp(RadiusButton), dims.Size.X, dims.Size.Y)
+							rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+							paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+							paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+
+							if offY := (dims.Size.Y - origH) / 2; offY > 0 {
+								st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+								call.Add(gtx.Ops)
+								st.Pop()
+							} else {
+								call.Add(gtx.Ops)
+							}
+							return dims
+						})
 					})
 				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
-					}),
-				)
+				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaGhostBtn(gtx, &a.btnModalCancel, i18n.T("Cancel"))
+						}),
+					)
+				})
 			}),
 		)
 	})

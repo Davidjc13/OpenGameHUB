@@ -43,19 +43,20 @@ func (a *App) layoutFloatingDetailDrawer(gtx layout.Context, w *app.Window, game
 		// Paint soft left drop shadow outside the drawer edge
 		paintLeftShadow(gtx.Ops, 0, availH, gtx.Dp(28))
 
-		gtx.Constraints.Min.X = drawerW
-		gtx.Constraints.Max.X = drawerW
-		gtx.Constraints.Min.Y = availH
-		gtx.Constraints.Max.Y = availH
-
-		r := gtx.Dp(RadiusPanelLg)
+		r := clampCornerRadius(gtx.Dp(RadiusPanelLg), drawerW, availH)
 		rr := clip.RRect{Rect: image.Rect(0, 0, drawerW, availH), NW: r, NE: r, SW: r, SE: r}
 		paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
 		paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
 
-		return layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		// Reset Min constraints so availH never leaks into inner children.
+		gtx.Constraints = layout.Constraints{
+			Min: image.Point{},
+			Max: image.Pt(drawerW, availH),
+		}
+
+		layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				// Header row: "Details" + close icon button
+				// Header row: "Details" + crisp 32x32dp close icon button
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -80,6 +81,7 @@ func (a *App) layoutFloatingDetailDrawer(gtx layout.Context, w *app.Window, game
 				}),
 			)
 		})
+		return layout.Dimensions{Size: image.Pt(drawerW, availH)}
 	})
 }
 
@@ -102,6 +104,8 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 					cw = gtx.Constraints.Max.X
 					ch = int(float64(cw) * 1.5)
 				}
+				gtx.Constraints.Min.X = gtx.Constraints.Max.X
+				gtx.Constraints.Min.Y = 0
 				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					gtx.Constraints = layout.Exact(image.Pt(cw, ch))
 					r := gtx.Dp(RadiusCover)
@@ -133,15 +137,11 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 						return a.avaloniaBadge(gtx, PlatformColor(game.Platform), a.pal.TextOnCover, game.Platform.Label())
 					}),
 				}
-				if len(game.AlternateListings) > 0 {
-					var names []string
-					for _, alt := range game.AlternateListings {
-						names = append(names, alt.Platform.Label())
-					}
+				if alsoOn := alsoOnBadgeLabel(game, false); alsoOn != "" {
 					badges = append(badges,
 						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, "+"+strings.Join(names, ", "))
+							return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, alsoOn)
 						}),
 					)
 				}
@@ -182,10 +182,12 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 		}))
 	}
 
-	// Primary action row: Launch/Install + Favorite icon button
+	// Primary action row matching Avalonia MainWindow.axaml (343-376):
+	// [Flexed(1) Primary Play/Install] + 8dp + [36x36 Heart] + (if alternates: 8dp + [36x36 Settings/ChooseStore])
+	hasAlternates := len(distinctAlternatePlatforms(game)) > 0
 	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 		return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			row := []layout.FlexChild{
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					return a.avaloniaPrimaryBtn(gtx, &a.btnLaunch, actionLabel)
 				}),
@@ -200,7 +202,16 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 					}
 					return a.avaloniaIconBtn(gtx, &a.btnToggleFav, icon, bg, col, unit.Dp(36))
 				}),
-			)
+			}
+			if hasAlternates {
+				row = append(row,
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaIconBtn(gtx, &a.btnChooseStore, IconSettings, a.pal.SurfaceAlt, a.pal.Text, unit.Dp(36))
+					}),
+				)
+			}
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, row...)
 		})
 	}))
 
@@ -214,14 +225,6 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 	}))
 
 	// Quiet action rows matching Avalonia DetailDrawer
-	if len(game.AlternateListings) > 0 {
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return a.avaloniaQuietBtn(gtx, &a.btnChooseStore, fmt.Sprintf("%s (%d)", i18n.T("ChooseInstallStoreTitle"), len(game.AlternateListings)+1), a.pal.TextSidebar)
-			})
-		}))
-	}
-
 	if game.InstallPath != "" {
 		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
