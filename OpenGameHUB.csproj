@@ -36,6 +36,8 @@
     <None Include="tools\**" />
     <Compile Remove="tests\**" />
     <None Include="tests\**" />
+    <Compile Remove="bridge\**" />
+    <None Include="bridge\**" />
   </ItemGroup>
 
   <ItemGroup Condition="Exists('third-party\legendary\legendary.exe')">
