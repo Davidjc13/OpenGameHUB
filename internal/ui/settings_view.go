@@ -20,6 +20,7 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/auth"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers/epic"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/xbox"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
@@ -104,6 +105,9 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 		go a.runInteractiveOAuthAsync(w, "epic")
 	}
 	if a.btnDisconnectEpic.Clicked(gtx) {
+		if a.svc.EpicCloud != nil {
+			go a.svc.EpicCloud.Logout(context.Background())
+		}
 		a.settingsDraft.EpicAccountId = ""
 		a.settingsDraft.EpicDisplayName = ""
 		a.settingsStatus = "Epic account disconnected"
@@ -260,6 +264,11 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 	status := a.settingsStatus
 	devUI := a.showDevUI
 	xboxAuth := a.svc.XboxCloud != nil && a.svc.XboxCloud.IsAuthenticated()
+	epicAuth := a.svc.EpicCloud != nil && a.svc.EpicCloud.IsAuthenticated()
+	epicName := draft.EpicDisplayName
+	if epicAuth && epicName == "" {
+		_, epicName = a.svc.EpicCloud.StoredUser()
+	}
 	a.mu.Unlock()
 
 	return a.layoutModalFrame(gtx, 560, 660, i18n.T("SettingsTitle"), func(gtx layout.Context) layout.Dimensions {
@@ -304,8 +313,11 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 
 						a.settingsSection(i18n.T("EpicLibrarySection"), func(gtx layout.Context) layout.Dimensions {
 							st := "Not connected"
-							if draft.HasEpicAuth() {
-								st = "Connected (" + draft.EpicDisplayName + ")"
+							if epicAuth || draft.HasEpicAuth() {
+								st = "Connected"
+								if epicName != "" {
+									st += " (" + epicName + ")"
+								}
 							}
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(a.mutedCaption(st)),
@@ -317,7 +329,7 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											if !draft.HasEpicAuth() {
+											if !epicAuth && !draft.HasEpicAuth() {
 												return layout.Dimensions{}
 											}
 											return a.settingGhostBtn(gtx, &a.btnDisconnectEpic, i18n.T("EpicDisconnectAccount"))
@@ -600,7 +612,7 @@ func (a *App) runInteractiveOAuthAsync(w *app.Window, provider string) {
 		status = "Xbox connected (" + gtg + ")"
 
 	case "epic":
-		epicURL := "https://legendary.gl/epiclogin"
+		epicURL := epic.AuthorizeURL()
 		res, err := auth.RunIsolatedAuth(ctx, "epic", epicURL, "", "Sign in — Epic Games")
 		if err != nil {
 			_ = winapi.ShellExecuteOpen(epicURL)
@@ -611,7 +623,7 @@ func (a *App) runInteractiveOAuthAsync(w *app.Window, provider string) {
 			status = "Epic sign-in cancelled"
 			break
 		}
-		accID, disp, err := a.svc.Legendary.RunAuthWithCode(ctx, res.Code)
+		accID, disp, err := a.svc.EpicCloud.CompleteLogin(ctx, res.Code)
 		if err != nil {
 			status = "Epic auth failed: " + err.Error()
 			break

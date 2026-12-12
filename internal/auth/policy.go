@@ -9,7 +9,7 @@ import (
 
 var (
 	XboxAllowedHosts      = []string{"login.live.com", "login.microsoftonline.com", "account.live.com", "signup.live.com"}
-	EpicAllowedHosts      = []string{"legendary.gl", "epicgames.com", "unrealengine.com"}
+	EpicAllowedHosts      = []string{"epicgames.com", "unrealengine.com"}
 	SteamAllowedHosts     = []string{"steamcommunity.com", "steampowered.com"}
 	BattleNetAllowedHosts = []string{"battle.net", "blizzard.com"}
 

@@ -29,7 +29,7 @@ import (
 type Service struct {
 	DB        *storage.GameDatabase
 	Settings  *storage.SettingsService
-	Legendary *epic.LegendaryClient
+	EpicCloud *epic.CloudClient
 	XboxCloud *xbox.CloudClient
 	Metadata  *covers.MetadataService
 }
@@ -46,7 +46,7 @@ func NewService(db *storage.GameDatabase, settings *storage.SettingsService) *Se
 	return &Service{
 		DB:        db,
 		Settings:  settings,
-		Legendary: epic.NewLegendaryClient(),
+		EpicCloud: epic.NewCloudClient(),
 		XboxCloud: xbox.NewCloudClient(),
 		Metadata:  covers.NewMetadataService(db, settings),
 	}
@@ -188,9 +188,9 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 	}
 
-	// 3.2 Epic cloud (legendary CLI — temporary until Phase 5 Go native Epic API)
-	if s.Legendary != nil && s.Legendary.IsAvailable() && s.Legendary.HasStoredCredentials() {
-		if epicCloud, err := s.Legendary.ListCloudGames(ctx, scanned); err == nil {
+	// 3.2 Epic cloud (native Go OAuth2 + Assets + Bulk Catalog client with DPAPI tokens)
+	if s.EpicCloud != nil && s.EpicCloud.IsAuthenticated() {
+		if epicCloud, err := s.EpicCloud.ListCloudGames(ctx, scanned); err == nil {
 			scanned = append(scanned, epicCloud...)
 		} else {
 			failedCloud[domain.PlatformEpic] = true
@@ -327,6 +327,9 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 // ReleasePostSyncMemory closes idle HTTP/TLS pools, shrinks SQLite page cache,
 // forces Go GC + OS memory return, and trims the Windows working set.
 func (s *Service) ReleasePostSyncMemory() {
+	if s.EpicCloud != nil && s.EpicCloud.HTTP != nil {
+		s.EpicCloud.HTTP.CloseIdleConnections()
+	}
 	if s.XboxCloud != nil && s.XboxCloud.HTTP != nil {
 		s.XboxCloud.HTTP.CloseIdleConnections()
 	}

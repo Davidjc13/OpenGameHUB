@@ -28,7 +28,7 @@ internal static class Program
     private static readonly Dictionary<string, string[]> Allowlists = new(StringComparer.OrdinalIgnoreCase)
     {
         ["xbox"] = ["login.live.com", "login.microsoftonline.com", "account.live.com", "signup.live.com"],
-        ["epic"] = ["legendary.gl", "epicgames.com", "unrealengine.com"],
+        ["epic"] = ["epicgames.com", "unrealengine.com"],
         ["steam"] = ["steamcommunity.com", "steampowered.com"],
         ["battlenet"] = ["battle.net", "blizzard.com"]
     };
