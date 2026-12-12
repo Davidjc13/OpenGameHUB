@@ -10,7 +10,8 @@ import (
 // Deduplicate mirrors C# GameLibraryMerger.Deduplicate:
 // 1. Groups games sharing the same existing normalized install path.
 // 2. Groups remaining games by catalog ID or normalized title.
-// 3. Picks preferred entry (installed > platform priority > lexicographical ID).
+// 3. Collapses same-platform entries sharing the same non-empty (Platform, PlatformGameId).
+// 4. Picks preferred entry (installed > platform priority > lexicographical ID) and merges preserved fields.
 func Deduplicate(games []domain.UnifiedGame) []domain.UnifiedGame {
 	pathGroups := make(map[string][]domain.UnifiedGame)
 	var pathOrder []string
@@ -30,7 +31,7 @@ func Deduplicate(games []domain.UnifiedGame) []domain.UnifiedGame {
 
 	combined := make([]domain.UnifiedGame, 0, len(pathOrder)+len(withoutPath))
 	for _, key := range pathOrder {
-		combined = append(combined, PickPreferred(pathGroups[key]))
+		combined = append(combined, mergeDuplicateGroup(pathGroups[key]))
 	}
 	combined = append(combined, withoutPath...)
 
@@ -46,13 +47,101 @@ func Deduplicate(games []domain.UnifiedGame) []domain.UnifiedGame {
 
 	result := make([]domain.UnifiedGame, 0, len(keyOrder))
 	for _, k := range keyOrder {
-		result = append(result, PickPreferred(keyGroups[k]))
+		result = append(result, mergeDuplicateGroup(keyGroups[k]))
 	}
+
+	result = ConsolidatePlatformDuplicates(result)
 
 	sort.SliceStable(result, func(i, j int) bool {
 		return strings.ToLower(result[i].Title) < strings.ToLower(result[j].Title)
 	})
 	return result
+}
+
+type platformGameKey struct {
+	platform       domain.Platform
+	platformGameID string
+}
+
+// ConsolidatePlatformDuplicates collapses same-platform entries sharing the same
+// non-empty (Platform, PlatformGameId) (case-insensitive), picking the preferred
+// entry (IsInstalled first) and merging preserved user/metadata fields from duplicates.
+func ConsolidatePlatformDuplicates(games []domain.UnifiedGame) []domain.UnifiedGame {
+	if len(games) <= 1 {
+		return games
+	}
+
+	type slot struct {
+		key    platformGameKey
+		hasKey bool
+		game   domain.UnifiedGame
+	}
+
+	groups := make(map[platformGameKey][]domain.UnifiedGame, len(games))
+	slots := make([]slot, 0, len(games))
+
+	for _, g := range games {
+		pgid := strings.ToLower(strings.TrimSpace(g.PlatformGameId))
+		if pgid == "" {
+			slots = append(slots, slot{game: g})
+			continue
+		}
+		k := platformGameKey{platform: g.Platform, platformGameID: pgid}
+		if _, exists := groups[k]; !exists {
+			slots = append(slots, slot{key: k, hasKey: true})
+		}
+		groups[k] = append(groups[k], g)
+	}
+
+	out := make([]domain.UnifiedGame, 0, len(slots))
+	for _, s := range slots {
+		if !s.hasKey {
+			out = append(out, s.game)
+			continue
+		}
+		out = append(out, mergeDuplicateGroup(groups[s.key]))
+	}
+	return out
+}
+
+func mergeDuplicateGroup(group []domain.UnifiedGame) domain.UnifiedGame {
+	if len(group) == 1 {
+		return group[0]
+	}
+
+	best := PickPreferred(group)
+	if best.LastPlayed != nil {
+		lp := *best.LastPlayed
+		best.LastPlayed = &lp
+	}
+
+	for _, other := range group {
+		if other.IsFavorite {
+			best.IsFavorite = true
+		}
+		if other.PlaytimeMinutes > best.PlaytimeMinutes {
+			best.PlaytimeMinutes = other.PlaytimeMinutes
+		}
+		if other.LastPlayed != nil && (best.LastPlayed == nil || other.LastPlayed.After(*best.LastPlayed)) {
+			lp := *other.LastPlayed
+			best.LastPlayed = &lp
+		}
+		if other.HasCustomCover && strings.TrimSpace(other.CoverPath) != "" && !best.HasCustomCover {
+			best.CoverPath = other.CoverPath
+			best.HasCustomCover = true
+		} else if strings.TrimSpace(best.CoverPath) == "" && strings.TrimSpace(other.CoverPath) != "" {
+			best.CoverPath = other.CoverPath
+			if other.HasCustomCover {
+				best.HasCustomCover = true
+			}
+		} else if other.HasCustomCover && strings.TrimSpace(best.CoverPath) == "" {
+			best.HasCustomCover = true
+		}
+		if strings.TrimSpace(best.CatalogCoverUrl) == "" && strings.TrimSpace(other.CatalogCoverUrl) != "" {
+			best.CatalogCoverUrl = other.CatalogCoverUrl
+		}
+	}
+	return best
 }
 
 func PreserveCatalogEntriesForFailedProviders(

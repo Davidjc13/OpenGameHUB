@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/covers"
@@ -60,6 +61,7 @@ func (s *Service) LoadCachedGames() ([]domain.UnifiedGame, error) {
 	if s.Metadata != nil {
 		s.Metadata.ReconcileCachedCovers(games)
 	}
+	games = ConsolidatePlatformDuplicates(games)
 	return games, nil
 }
 
@@ -142,50 +144,13 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 	if curSettings.IsSteamApiConfigured() {
 		if owned, err := steam.FetchOwnedGames(ctx, curSettings.SteamApiKey, curSettings.SteamId); err == nil {
 			ownedSteam = owned
-			for _, o := range owned {
-				appID := strconv.Itoa(o.AppID)
-				var lp *time.Time
-				if o.RtimeLastPlayed > 0 {
-					t := time.Unix(o.RtimeLastPlayed, 0).UTC()
-					lp = &t
-				}
-				g := domain.UnifiedGame{
-					Id:              "steam:" + appID,
-					Platform:        domain.PlatformSteam,
-					PlatformGameId:  appID,
-					Title:           o.Name,
-					IsInstalled:     false,
-					PlaytimeMinutes: o.PlaytimeForever,
-					LastPlayed:      lp,
-					CatalogCoverUrl: steam.SteamCoverURL(appID),
-					LaunchSpec:      domain.ProtocolLaunch("steam://install/" + appID),
-				}
-				if !IsExcluded(g) {
-					scanned = append(scanned, g)
-				}
-			}
+			scanned = appendSteamOwnedGames(scanned, owned)
 		} else {
 			failedCloud[domain.PlatformSteam] = true
 			stats.PlatformFailures = append(stats.PlatformFailures, "steam-cloud: "+err.Error())
 		}
 	} else {
-		for _, localApp := range steam.ReadLocalOwnedApps("") {
-			appID := strconv.Itoa(localApp.AppID)
-			g := domain.UnifiedGame{
-				Id:              "steam:" + appID,
-				Platform:        domain.PlatformSteam,
-				PlatformGameId:  appID,
-				Title:           "Steam App " + appID,
-				IsInstalled:     false,
-				PlaytimeMinutes: localApp.PlaytimeMinutes,
-				LastPlayed:      localApp.LastPlayed,
-				CatalogCoverUrl: steam.SteamCoverURL(appID),
-				LaunchSpec:      domain.ProtocolLaunch("steam://install/" + appID),
-			}
-			if !IsExcluded(g) {
-				scanned = append(scanned, g)
-			}
-		}
+		scanned = appendSteamLocalOwnedApps(scanned, steam.ReadLocalOwnedApps(""))
 	}
 
 	// 3.2 Epic cloud (native Go OAuth2 + Assets + Bulk Catalog client with DPAPI tokens)
@@ -254,14 +219,13 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 		}
 		for i := range merged {
 			if merged[i].Platform == domain.PlatformSteam {
-				if o, ok := playtimeByApp[merged[i].PlatformGameId]; ok {
-					if o.PlaytimeForever > merged[i].PlaytimeMinutes {
-						merged[i].PlaytimeMinutes = o.PlaytimeForever
-					}
-					if o.RtimeLastPlayed > 0 && merged[i].LastPlayed == nil {
+				if o, ok := playtimeByApp[strings.TrimSpace(merged[i].PlatformGameId)]; ok {
+					var lp *time.Time
+					if o.RtimeLastPlayed > 0 {
 						t := time.Unix(o.RtimeLastPlayed, 0).UTC()
-						merged[i].LastPlayed = &t
+						lp = &t
 					}
+					mergeSteamCloudStats(&merged[i], o.PlaytimeForever, lp)
 				}
 			}
 		}
@@ -350,4 +314,87 @@ func (s *Service) ReleasePostSyncMemory() {
 	if os.Getenv("OPENGAMEHUB_NO_POST_SYNC_TRIM") != "1" {
 		winapi.TrimWorkingSet()
 	}
+}
+
+func indexInstalledSteamByAppID(games []domain.UnifiedGame) map[string][]int {
+	installed := make(map[string][]int)
+	for i := range games {
+		if games[i].Platform == domain.PlatformSteam && games[i].IsInstalled {
+			if appID := strings.ToLower(strings.TrimSpace(games[i].PlatformGameId)); appID != "" {
+				installed[appID] = append(installed[appID], i)
+			}
+		}
+	}
+	return installed
+}
+
+func mergeSteamCloudStats(dst *domain.UnifiedGame, playtimeMinutes int, lastPlayed *time.Time) {
+	if playtimeMinutes > dst.PlaytimeMinutes {
+		dst.PlaytimeMinutes = playtimeMinutes
+	}
+	if lastPlayed != nil && (dst.LastPlayed == nil || lastPlayed.After(*dst.LastPlayed)) {
+		lp := *lastPlayed
+		dst.LastPlayed = &lp
+	}
+}
+
+func appendSteamOwnedGames(scanned []domain.UnifiedGame, owned []steam.OwnedGame) []domain.UnifiedGame {
+	installedByAppID := indexInstalledSteamByAppID(scanned)
+	for _, o := range owned {
+		appID := strconv.Itoa(o.AppID)
+		var lp *time.Time
+		if o.RtimeLastPlayed > 0 {
+			t := time.Unix(o.RtimeLastPlayed, 0).UTC()
+			lp = &t
+		}
+		if idxs, ok := installedByAppID[strings.ToLower(appID)]; ok {
+			for _, idx := range idxs {
+				mergeSteamCloudStats(&scanned[idx], o.PlaytimeForever, lp)
+			}
+			continue
+		}
+		g := domain.UnifiedGame{
+			Id:              "steam:" + appID,
+			Platform:        domain.PlatformSteam,
+			PlatformGameId:  appID,
+			Title:           o.Name,
+			IsInstalled:     false,
+			PlaytimeMinutes: o.PlaytimeForever,
+			LastPlayed:      lp,
+			CatalogCoverUrl: steam.SteamCoverURL(appID),
+			LaunchSpec:      domain.ProtocolLaunch("steam://install/" + appID),
+		}
+		if !IsExcluded(g) {
+			scanned = append(scanned, g)
+		}
+	}
+	return scanned
+}
+
+func appendSteamLocalOwnedApps(scanned []domain.UnifiedGame, localApps []steam.LocalAppEntry) []domain.UnifiedGame {
+	installedByAppID := indexInstalledSteamByAppID(scanned)
+	for _, localApp := range localApps {
+		appID := strconv.Itoa(localApp.AppID)
+		if idxs, ok := installedByAppID[strings.ToLower(appID)]; ok {
+			for _, idx := range idxs {
+				mergeSteamCloudStats(&scanned[idx], localApp.PlaytimeMinutes, localApp.LastPlayed)
+			}
+			continue
+		}
+		g := domain.UnifiedGame{
+			Id:              "steam:" + appID,
+			Platform:        domain.PlatformSteam,
+			PlatformGameId:  appID,
+			Title:           "Steam App " + appID,
+			IsInstalled:     false,
+			PlaytimeMinutes: localApp.PlaytimeMinutes,
+			LastPlayed:      localApp.LastPlayed,
+			CatalogCoverUrl: steam.SteamCoverURL(appID),
+			LaunchSpec:      domain.ProtocolLaunch("steam://install/" + appID),
+		}
+		if !IsExcluded(g) {
+			scanned = append(scanned, g)
+		}
+	}
+	return scanned
 }

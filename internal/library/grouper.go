@@ -9,11 +9,12 @@ import (
 
 // GroupByTitle mirrors C# GameLibraryGrouper.GroupByTitle:
 // merges copies of the same game across different platforms into AlternateListings,
-// leaving PlatformCustom and same-platform duplicates untouched.
+// leaving PlatformCustom untouched and collapsing same-platform duplicates defensively first.
 func GroupByTitle(games []domain.UnifiedGame) []domain.UnifiedGame {
 	if len(games) == 0 {
 		return nil
 	}
+	games = ConsolidatePlatformDuplicates(games)
 
 	titleGroups := make(map[string][]domain.UnifiedGame)
 	for _, g := range games {
@@ -47,6 +48,14 @@ func GroupByTitle(games []domain.UnifiedGame) []domain.UnifiedGame {
 		sort.SliceStable(alts, func(i, j int) bool {
 			return strings.ToLower(alts[i].Platform.Label()) < strings.ToLower(alts[j].Platform.Label())
 		})
+		if strings.TrimSpace(primary.CoverPath) == "" {
+			for _, alt := range alts {
+				if strings.TrimSpace(alt.CoverPath) != "" {
+					primary.CoverPath = alt.CoverPath
+					break
+				}
+			}
+		}
 		primary.AlternateListings = alts
 		groupedPrimaries[titleKey] = primary
 	}
@@ -68,4 +77,20 @@ func GroupByTitle(games []domain.UnifiedGame) []domain.UnifiedGame {
 		return strings.ToLower(result[i].Title) < strings.ToLower(result[j].Title)
 	})
 	return result
+}
+
+// UninstalledInstallTargets returns all uninstalled install targets for a game
+// in order: [primary (if !IsInstalled), alts where !IsInstalled].
+// Mirrors Avalonia GameItemViewModel.GetUninstalledInstallTargets().
+func UninstalledInstallTargets(game domain.UnifiedGame) []domain.UnifiedGame {
+	var targets []domain.UnifiedGame
+	if !game.IsInstalled {
+		targets = append(targets, game)
+	}
+	for _, alt := range game.AlternateListings {
+		if !alt.IsInstalled {
+			targets = append(targets, alt)
+		}
+	}
+	return targets
 }
