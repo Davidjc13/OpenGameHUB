@@ -426,6 +426,65 @@ func (g *GameDatabase) UpdateCoverPath(id, coverPath string) error {
 	return err
 }
 
+func (g *GameDatabase) SetCustomCover(id string, hasCustom bool) error {
+	_, err := g.db.Exec("UPDATE games SET custom_cover = ? WHERE id = ?", boolToInt(hasCustom), id)
+	return err
+}
+
+func (g *GameDatabase) UpdatePlaytime(id string, playtimeMinutes int, lastPlayed *time.Time) error {
+	var lp any
+	if lastPlayed != nil {
+		lp = lastPlayed.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := g.db.Exec(
+		"UPDATE games SET playtime_minutes = ?, last_played = COALESCE(?, last_played) WHERE id = ?",
+		playtimeMinutes, lp, id,
+	)
+	return err
+}
+
+func (g *GameDatabase) RenameCollection(id, name string) error {
+	_, err := g.db.Exec(
+		"UPDATE collections SET name = ?, updated_at = ? WHERE id = ?",
+		strings.TrimSpace(name), time.Now().UTC().Format(time.RFC3339Nano), id,
+	)
+	return err
+}
+
+func (g *GameDatabase) DeleteCollection(id string) error {
+	_, err := g.db.Exec("DELETE FROM collections WHERE id = ?", id)
+	return err
+}
+
+func (g *GameDatabase) RemoveGameFromCollection(collectionID, gameID string) error {
+	_, err := g.db.Exec(
+		"DELETE FROM collection_games WHERE collection_id = ? AND game_id = ?",
+		collectionID, gameID,
+	)
+	return err
+}
+
+func (g *GameDatabase) GetMembershipIndex() (map[string]map[string]struct{}, error) {
+	rows, err := g.db.Query("SELECT collection_id, game_id FROM collection_games")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	idx := make(map[string]map[string]struct{})
+	for rows.Next() {
+		var colID, gameID string
+		if err := rows.Scan(&colID, &gameID); err != nil {
+			return nil, err
+		}
+		if idx[gameID] == nil {
+			idx[gameID] = make(map[string]struct{})
+		}
+		idx[gameID][colID] = struct{}{}
+	}
+	return idx, rows.Err()
+}
+
 func (g *GameDatabase) RecordLauncherLaunch(id string, launchedAt time.Time) error {
 	_, err := g.db.Exec(
 		"UPDATE games SET last_played = ? WHERE id = ?",
