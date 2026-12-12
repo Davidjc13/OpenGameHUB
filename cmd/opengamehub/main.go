@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"runtime/pprof"
 
 	"gioui.org/app"
 
@@ -22,6 +23,7 @@ func main() {
 	dbPath := flag.String("db", "", "Path to library.db")
 	bridgePath := flag.String("bridge", "", "Optional path to ogh-bridge.exe")
 	benchSec := flag.Int("bench-seconds", 0, "If > 0, print memory stats after N seconds and exit")
+	memProf := flag.String("memprofile", "", "Optional path to write heap profile on bench exit")
 	flag.Parse()
 
 	db, err := storage.OpenGameDatabase(*dbPath)
@@ -41,6 +43,14 @@ func main() {
 		err := gui.Run(ui.RunOptions{
 			BenchSeconds: *benchSec,
 			ShowMetrics:  os.Getenv("OPENGAMEHUB_DEV") == "1" || *benchSec > 0,
+			OnBenchDone: func() {
+				if *memProf != "" {
+					if f, err := os.Create(*memProf); err == nil {
+						_ = pprof.WriteHeapProfile(f)
+						_ = f.Close()
+					}
+				}
+			},
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ui exited with error: %v\n", err)

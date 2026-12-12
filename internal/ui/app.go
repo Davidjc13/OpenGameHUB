@@ -11,11 +11,13 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/font"
+	"gioui.org/font/gofont"
 	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -28,9 +30,9 @@ import (
 
 const (
 	pageSize       = 24
-	coverThumbW    = 180
-	coverThumbH    = 270
-	maxCachedCover = 48
+	coverThumbW    = 160
+	coverThumbH    = 240
+	maxCachedCover = 32
 )
 
 var (
@@ -55,6 +57,7 @@ type App struct {
 	mu         sync.Mutex
 	allGames   []domain.UnifiedGame
 	filtered   []domain.UnifiedGame
+	imageOps   map[string]paint.ImageOp
 	loadingImg map[string]bool
 	failedImg  map[string]bool
 	refreshing bool
@@ -88,10 +91,14 @@ type App struct {
 type RunOptions struct {
 	BenchSeconds int
 	ShowMetrics  bool
+	OnBenchDone  func()
 }
 
 func NewApp(svc *library.Service) *App {
 	th := material.NewTheme()
+	// Avoid loading giant multi-megabyte Windows system fallback fonts (CJK/Symbol)
+	// into RAM; use the lightweight embedded Go font collection only.
+	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 	th.Palette.Bg = colBg
 	th.Palette.Fg = colText
 	th.Palette.ContrastBg = colAccent
@@ -102,6 +109,7 @@ func NewApp(svc *library.Service) *App {
 		theme:      th,
 		coverCache: covers.NewLRUCache(maxCachedCover),
 		decodeSem:  make(chan struct{}, 2), // max 2 concurrent cover decoders
+		imageOps:   make(map[string]paint.ImageOp, maxCachedCover),
 		loadingImg: make(map[string]bool),
 		failedImg:  make(map[string]bool),
 		viewKind:   domain.ViewAllGames,
@@ -178,6 +186,9 @@ func (a *App) Run(opts RunOptions) error {
 				snap.NumGC,
 				snap.NumGoroutines,
 			)
+			if opts.OnBenchDone != nil {
+				opts.OnBenchDone()
+			}
 			w.Perform(system.ActionClose)
 		}()
 	}
@@ -244,9 +255,11 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	totalPages := a.totalPagesLocked()
 	if a.btnPrevPage.Clicked(gtx) && a.page > 0 {
 		a.page--
+		a.pruneCoverOpsLocked()
 	}
 	if a.btnNextPage.Clicked(gtx) && a.page+1 < totalPages {
 		a.page++
+		a.pruneCoverOpsLocked()
 	}
 
 	if a.btnRefresh.Clicked(gtx) && !a.refreshing {
@@ -323,6 +336,7 @@ func (a *App) applyFilterLocked() {
 	if a.page >= a.totalPagesLocked() {
 		a.page = 0
 	}
+	a.pruneCoverOpsLocked()
 }
 
 func (a *App) totalPagesLocked() int {
@@ -356,14 +370,28 @@ func (a *App) selectedGameLocked() *domain.UnifiedGame {
 	return nil
 }
 
-func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) *image.RGBA {
-	if img, ok := a.coverCache.Get(game.Id); ok {
-		return img
+func (a *App) pruneCoverOpsLocked() {
+	keep := make(map[string]struct{}, pageSize)
+	for _, g := range a.currentPageGamesLocked() {
+		keep[g.Id] = struct{}{}
 	}
+	for id := range a.imageOps {
+		if _, ok := keep[id]; !ok {
+			delete(a.imageOps, id)
+		}
+	}
+	a.coverCache.Clear()
+}
+
+func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.ImageOp, bool) {
 	a.mu.Lock()
+	if op, ok := a.imageOps[game.Id]; ok {
+		a.mu.Unlock()
+		return op, true
+	}
 	if a.loadingImg[game.Id] || a.failedImg[game.Id] {
 		a.mu.Unlock()
-		return nil
+		return paint.ImageOp{}, false
 	}
 	a.loadingImg[game.Id] = true
 	a.mu.Unlock()
@@ -404,16 +432,23 @@ func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) *image.R
 		}
 		if err != nil || img == nil {
 			a.failedImg[g.Id] = true
+			a.mu.Unlock()
+			return
 		}
+		imgOp := paint.NewImageOp(img)
+		imgOp.Filter = paint.FilterLinear
+		a.imageOps[g.Id] = imgOp
+		remaining := len(a.loadingImg)
 		a.mu.Unlock()
 
-		if err == nil && img != nil {
-			a.coverCache.Put(g.Id, img)
-			w.Invalidate()
+		a.coverCache.Put(g.Id, img)
+		if remaining == 0 {
+			debug.FreeOSMemory()
 		}
+		w.Invalidate()
 	}(game)
 
-	return nil
+	return paint.ImageOp{}, false
 }
 
 func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
@@ -667,9 +702,7 @@ func (a *App) layoutGameCard(gtx layout.Context, w *app.Window, game domain.Unif
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					imgH := gtx.Dp(196)
 					gtx.Constraints = layout.Exact(image.Pt(cardW, imgH))
-					if thumb := a.ensureCoverLoaded(game, w); thumb != nil {
-						imgOp := paint.NewImageOp(thumb)
-						imgOp.Filter = paint.FilterLinear
+					if imgOp, ok := a.ensureCoverLoaded(game, w); ok {
 						return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
 					}
 					paint.FillShape(gtx.Ops, colCardHover, clip.Rect{Max: image.Pt(cardW, imgH)}.Op())
@@ -695,7 +728,7 @@ func (a *App) layoutGameCard(gtx layout.Context, w *app.Window, game domain.Unif
 									statusCol = colGreen
 								}
 								if game.IsFavorite {
-									status = "★ " + status
+									status = "* " + status
 									statusCol = colAmber
 								}
 								lbl := material.Caption(a.theme, game.Platform.Label()+" · "+status)
@@ -724,9 +757,9 @@ func (a *App) layoutDetailBar(gtx layout.Context, game domain.UnifiedGame) layou
 			if game.IsInstalled {
 				actionLabel = "Play"
 			}
-			favLabel := "☆ Favorite"
+			favLabel := "Favorite"
 			if game.IsFavorite {
-				favLabel = "★ Favorited"
+				favLabel = "* Favorited"
 			}
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {

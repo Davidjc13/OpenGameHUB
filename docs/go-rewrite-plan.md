@@ -22,9 +22,15 @@
 
 ## Migration Phases
 
-- **Phase 0 (In Progress)**: Go toolchain, `ogh-diag` memory benchmark, Gio UI PoC with paginated cover grid + live RAM metrics, ephemeral `ogh-bridge.exe`.
-- **Phase 1**: Core domain, SQLite `GameDatabase`, DPAPI `SecretsStore`, `SettingsService`, `GameLibraryMerger`, `LibraryFilterPipeline`, `GameLaunchService`, native Go providers (Steam, GOG, Epic manifests, Xbox manifest reader, Ubisoft, Riot, Rockstar, Battle.net, EA logs).
-- **Phase 2**: Full Desktop UI in Gio (Grid/List, Sidebar collections, Settings, onboarding, `en`/`es` i18n, custom covers, updater) + isolated `ogh-auth` WebView2 helper + Inno Setup packaging.
+- **Phase 0 (Completed)**: Go toolchain (`1.27.4`), `ogh-diag` memory benchmark, Gio UI PoC with paginated cover grid + live RAM metrics, ephemeral `ogh-bridge.exe`.
+- **Phase 1 (Completed)**: Full backend parity in Go — all **9 providers** (Steam VDF/ACF + Web API + local VDF, Epic `.item` + `legendary`, GOG `galaxy-2.0.db`, Ubisoft protobuf+YAML, EA registry/XML + ephemeral bridge decrypt + log fallback, Battle.net `product.db` protobuf + registry + embedded catalog, Riot metadata/catalog, Rockstar AES `titles.dat`, Xbox DPAPI tokens + PC Game Pass SIGL/DisplayCatalog + `AppxManifest.xml`), full `MetadataService` cover pipeline (local, CDNs, IGDB, SteamGridDB, Steam Store, Wikipedia, 600×900 JPEG normalizer), `GameLibraryGrouper`, `GameProcessMonitor` (`CreateToolhelp32Snapshot`, 0 WMI), `CustomGameService`, `PreferencesTransfer`, OAuth security policies (`AuthHostPolicy`, PKCE), GitHub Releases updater + SHA-256 verification, and `ogh-diag -diff` shadow parity verification.
+  - **Measured Phase 1 results (real 532-game scan across all 9 providers, ephemeral `ogh-bridge`)**:
+    - Scan time: **7.82 s** (vs 20.2 s in C# `tools/Diag`)
+    - Working set: **8.5 MB → 24.7 MB** (vs 24.3 → **305.4 MB** in C# `tools/Diag`)
+    - Go heap alloc: **0.5 MB → 1.5 MB** (vs 0.8 → **59.2 MB** in C# `tools/Diag`)
+    - Covers resolved/available: **531 / 532** (52/52 Steam, 5/5 Riot, 474/474 Game Pass)
+    - UI profiling fix: switching Gio to `text.NoSystemFonts()` + cached `paint.ImageOp` cut live Go UI heap in half (34 MB → 17 MB) and eliminated per-frame D3D11 texture allocations.
+- **Phase 2 (Next)**: Full Desktop UI in Gio (Grid/List, Sidebar collections, Settings, onboarding, `en`/`es` i18n, custom covers, updater) + isolated `ogh-auth` WebView2 helper + Inno Setup packaging + further D3D11/software GPU memory profiling.
 - **Phase 3**: Console Mode (fullscreen gamepad UI, XInput, CoreAudio volume, Discord IPC, OSK, SMTC/Discord toast integration).
-- **Phase 4 (Remove C# entirely)**: Replace `GameFinder.Xbox` (`.GamingRoot` scanner), remaining `GameLib.NET` launchers (Ubisoft/Rockstar registry + existing native scanners), and `GameFinder.EADesktop` (Go WMI/SMBIOS hardware fingerprint + `crypto/aes`). Validate 1:1 parity via `ogh-diag` shadow diff, then delete `bridge/OghCSharpBridge`.
+- **Phase 4 (Remove C# entirely)**: Replace `GameFinder.Xbox` (`.GamingRoot` scanner), remaining `GameLib.NET` launchers (Ubisoft/Rockstar registry + existing native scanners), and `GameFinder.EADesktop` (Go WMI/SMBIOS hardware fingerprint + `crypto/aes`). Validate 1:1 parity via `ogh-diag -diff`, then delete `bridge/OghCSharpBridge`.
 - **Phase 5 (Remove `legendary.exe`)**: Implement native Go Epic OAuth2 + Assets/Catalog client with DPAPI token storage and one-time migration from `~/.config/legendary/user.json`.
