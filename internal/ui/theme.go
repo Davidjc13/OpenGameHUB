@@ -9,62 +9,134 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 )
 
+// Avalonia layout corner radius tokens (Styles/Tokens.axaml).
+const (
+	RadiusBadge   = 6
+	RadiusButton  = 8
+	RadiusInput   = 10
+	RadiusPanel   = 12
+	RadiusCover   = 12
+	RadiusCard    = 14
+	RadiusPanelLg = 16
+)
+
+// ThemePalette mirrors Styles/Tokens.axaml Dark and Light ThemeDictionaries 1:1.
 type ThemePalette struct {
-	IsLight     bool
-	Bg          color.NRGBA
-	Sidebar     color.NRGBA
-	Surface     color.NRGBA
-	SurfaceAlt  color.NRGBA
-	CardHover   color.NRGBA
-	Accent      color.NRGBA
-	AccentHover color.NRGBA
-	Success     color.NRGBA
-	Warning     color.NRGBA
-	Danger      color.NRGBA
-	Text        color.NRGBA
-	Muted       color.NRGBA
-	Border      color.NRGBA
-	DrawerBg    color.NRGBA
-	OverlayBg   color.NRGBA
+	IsLight bool
+
+	// Surfaces (exact Avalonia names + legacy aliases kept for compatibility)
+	Bg         color.NRGBA // ColorBgApp
+	Sidebar    color.NRGBA // ColorBgApp (transparent rail over app bg)
+	BgPanel    color.NRGBA // ColorBgPanel
+	Surface    color.NRGBA // ColorBgCard
+	SurfaceAlt color.NRGBA // ColorBgInput
+	BgCover    color.NRGBA // ColorBgCover
+	BgBanner   color.NRGBA // ColorBgBanner
+	BgDevPanel color.NRGBA // ColorBgDevPanel
+	CardHover  color.NRGBA // ColorBgHover
+	BgSelected color.NRGBA // ColorBgSelected
+	DrawerBg   color.NRGBA // ColorBgPanel
+	OverlayBg  color.NRGBA // Modal backdrop scrim
+	OverlayDim color.NRGBA // ColorOverlayDim (non-installed cover dim)
+
+	// Borders & Accents
+	Border       color.NRGBA // ColorBorder
+	BorderBanner color.NRGBA // ColorBorderBanner
+	BorderDev    color.NRGBA // ColorBorderDev
+	Accent       color.NRGBA // ColorAccent
+	AccentHover  color.NRGBA // ColorAccentHover
+	Favorite     color.NRGBA // BrushFavorite (#F5C451)
+	Success      color.NRGBA
+	Warning      color.NRGBA
+	Danger       color.NRGBA
+
+	// Typography hierarchy
+	Text          color.NRGBA // ColorTextPrimary
+	Muted         color.NRGBA // ColorTextSecondary
+	TextTertiary  color.NRGBA // ColorTextTertiary
+	TextMuted     color.NRGBA // ColorTextMuted
+	TextLabel     color.NRGBA // ColorTextLabel
+	TextSidebar   color.NRGBA // ColorTextSidebar
+	TextStatus    color.NRGBA // ColorTextStatus
+	TextBanner    color.NRGBA // ColorTextBanner
+	TextDev       color.NRGBA // ColorTextDev
+	TextOnCover   color.NRGBA // ColorTextOnCover (#FFFFFF)
 }
 
 var DarkPalette = ThemePalette{
-	IsLight:     false,
-	Bg:          color.NRGBA{R: 15, G: 17, B: 23, A: 255},
-	Sidebar:     color.NRGBA{R: 20, G: 24, B: 33, A: 255},
-	Surface:     color.NRGBA{R: 26, G: 31, B: 44, A: 255},
-	SurfaceAlt:  color.NRGBA{R: 32, G: 39, B: 55, A: 255},
-	CardHover:   color.NRGBA{R: 38, G: 46, B: 65, A: 255},
-	Accent:      color.NRGBA{R: 61, G: 106, B: 242, A: 255},
-	AccentHover: color.NRGBA{R: 82, G: 124, B: 250, A: 255},
-	Success:     color.NRGBA{R: 34, G: 197, B: 94, A: 255},
-	Warning:     color.NRGBA{R: 245, G: 158, B: 11, A: 255},
-	Danger:      color.NRGBA{R: 239, G: 68, B: 68, A: 255},
-	Text:        color.NRGBA{R: 236, G: 241, B: 249, A: 255},
-	Muted:       color.NRGBA{R: 148, G: 163, B: 184, A: 255},
-	Border:      color.NRGBA{R: 43, G: 52, B: 72, A: 255},
-	DrawerBg:    color.NRGBA{R: 21, G: 25, B: 36, A: 255},
-	OverlayBg:   color.NRGBA{R: 8, G: 10, B: 15, A: 205},
+	IsLight:      false,
+	Bg:           rgb(0x0B, 0x0D, 0x12),
+	Sidebar:      rgb(0x0B, 0x0D, 0x12),
+	BgPanel:      rgb(0x14, 0x18, 0x22),
+	Surface:      rgb(0x1B, 0x21, 0x30),
+	SurfaceAlt:   rgb(0x1A, 0x20, 0x30),
+	BgCover:      rgb(0x10, 0x14, 0x1C),
+	BgBanner:     rgb(0x15, 0x20, 0x33),
+	BgDevPanel:   rgb(0x1A, 0x12, 0x18),
+	CardHover:    rgb(0x26, 0x2D, 0x3E),
+	BgSelected:   rgb(0x2A, 0x36, 0x54),
+	DrawerBg:     rgb(0x14, 0x18, 0x22),
+	OverlayBg:    rgba(0x0B, 0x0D, 0x12, 0xB3),
+	OverlayDim:   rgba(0x0B, 0x0D, 0x12, 0x99),
+	Border:       rgb(0x2C, 0x34, 0x48),
+	BorderBanner: rgb(0x3D, 0x6F, 0xB8),
+	BorderDev:    rgb(0x5C, 0x30, 0x40),
+	Accent:       rgb(0x3D, 0x6A, 0xF2),
+	AccentHover:  rgb(0x4F, 0x7B, 0xFF),
+	Favorite:     rgb(0xF5, 0xC4, 0x51),
+	Success:      rgb(0x3E, 0xB0, 0x48),
+	Warning:      rgb(0xF5, 0xC4, 0x51),
+	Danger:       rgb(0xE2, 0x4B, 0x4A),
+	Text:         rgb(0xF4, 0xF7, 0xFF),
+	Muted:        rgb(0x9A, 0xA6, 0xBF),
+	TextTertiary: rgb(0x7E, 0x8A, 0xA3),
+	TextMuted:    rgb(0x6B, 0x7A, 0x96),
+	TextLabel:    rgb(0xD7, 0xDF, 0xF1),
+	TextSidebar:  rgb(0xC5, 0xCE, 0xE0),
+	TextStatus:   rgb(0x8B, 0x97, 0xB0),
+	TextBanner:   rgb(0xE8, 0xF0, 0xFF),
+	TextDev:      rgb(0xF2, 0xB8, 0xC6),
+	TextOnCover:  rgb(0xFF, 0xFF, 0xFF),
 }
 
 var LightPalette = ThemePalette{
-	IsLight:     true,
-	Bg:          color.NRGBA{R: 244, G: 246, B: 250, A: 255},
-	Sidebar:     color.NRGBA{R: 235, G: 239, B: 246, A: 255},
-	Surface:     color.NRGBA{R: 255, G: 255, B: 255, A: 255},
-	SurfaceAlt:  color.NRGBA{R: 241, G: 245, B: 249, A: 255},
-	CardHover:   color.NRGBA{R: 226, G: 232, B: 240, A: 255},
-	Accent:      color.NRGBA{R: 49, G: 94, B: 230, A: 255},
-	AccentHover: color.NRGBA{R: 37, G: 78, B: 210, A: 255},
-	Success:     color.NRGBA{R: 22, G: 163, B: 74, A: 255},
-	Warning:     color.NRGBA{R: 217, G: 119, B: 6, A: 255},
-	Danger:      color.NRGBA{R: 220, G: 38, B: 38, A: 255},
-	Text:        color.NRGBA{R: 17, G: 24, B: 39, A: 255},
-	Muted:       color.NRGBA{R: 100, G: 116, B: 139, A: 255},
-	Border:      color.NRGBA{R: 203, G: 213, B: 225, A: 255},
-	DrawerBg:    color.NRGBA{R: 250, G: 251, B: 253, A: 255},
-	OverlayBg:   color.NRGBA{R: 15, G: 23, B: 42, A: 145},
+	IsLight:      true,
+	Bg:           rgb(0xEE, 0xF1, 0xF6),
+	Sidebar:      rgb(0xEE, 0xF1, 0xF6),
+	BgPanel:      rgb(0xFF, 0xFF, 0xFF),
+	Surface:      rgb(0xFF, 0xFF, 0xFF),
+	SurfaceAlt:   rgb(0xF7, 0xF8, 0xFB),
+	BgCover:      rgb(0xE4, 0xE9, 0xF2),
+	BgBanner:     rgb(0xE8, 0xEE, 0xF8),
+	BgDevPanel:   rgb(0xF8, 0xEB, 0xEF),
+	CardHover:    rgb(0xE8, 0xED, 0xF5),
+	BgSelected:   rgb(0xE3, 0xE9, 0xF8),
+	DrawerBg:     rgb(0xFF, 0xFF, 0xFF),
+	OverlayBg:    rgba(0x0F, 0x17, 0x2A, 0x88),
+	OverlayDim:   rgba(0x00, 0x00, 0x00, 0x66),
+	Border:       rgb(0xD5, 0xDC, 0xE8),
+	BorderBanner: rgb(0x3D, 0x6F, 0xB8),
+	BorderDev:    rgb(0xC8, 0x78, 0x88),
+	Accent:       rgb(0x3D, 0x6A, 0xF2),
+	AccentHover:  rgb(0x2F, 0x5A, 0xE0),
+	Favorite:     rgb(0xF5, 0xC4, 0x51),
+	Success:      rgb(0x16, 0xA3, 0x4A),
+	Warning:      rgb(0xD9, 0x77, 0x06),
+	Danger:       rgb(0xDC, 0x26, 0x26),
+	Text:         rgb(0x16, 0x1C, 0x28),
+	Muted:        rgb(0x5A, 0x66, 0x7C),
+	TextTertiary: rgb(0x6B, 0x77, 0x8C),
+	TextMuted:    rgb(0x8A, 0x95, 0xA8),
+	TextLabel:    rgb(0x2A, 0x34, 0x48),
+	TextSidebar:  rgb(0x3A, 0x45, 0x58),
+	TextStatus:   rgb(0x5A, 0x66, 0x7C),
+	TextBanner:   rgb(0x1A, 0x2A, 0x44),
+	TextDev:      rgb(0x8B, 0x30, 0x40),
+	TextOnCover:  rgb(0xFF, 0xFF, 0xFF),
 }
+
+func rgb(r, g, b uint8) color.NRGBA         { return color.NRGBA{R: r, G: g, B: b, A: 255} }
+func rgba(r, g, b, a uint8) color.NRGBA     { return color.NRGBA{R: r, G: g, B: b, A: a} }
 
 func ResolvePalette(mode domain.ThemeMode) ThemePalette {
 	switch mode {
@@ -94,32 +166,43 @@ func IsWindowsLightTheme() bool {
 	return err == nil && val == 1
 }
 
-// PlatformColor matches C# PlatformBrushes.For exactly.
+// PlatformColor matches C# PlatformBrushes.For 1:1.
 func PlatformColor(p domain.Platform) color.NRGBA {
 	switch p {
 	case domain.PlatformSteam:
-		return color.NRGBA{R: 0x1B, G: 0x6F, B: 0xAD, A: 255}
+		return rgb(0x1B, 0x6F, 0xAD)
 	case domain.PlatformEpic:
-		return color.NRGBA{R: 0x45, G: 0x45, B: 0x4A, A: 255}
+		return rgb(0x2F, 0x2F, 0x2F)
 	case domain.PlatformGog:
-		return color.NRGBA{R: 0x86, G: 0x32, B: 0x8A, A: 255}
+		return rgb(0x86, 0x32, 0x8A)
 	case domain.PlatformUbisoft:
-		return color.NRGBA{R: 0x00, G: 0x70, B: 0xFF, A: 255}
+		return rgb(0x00, 0x70, 0xFF)
 	case domain.PlatformEa:
-		return color.NRGBA{R: 0xFF, G: 0x47, B: 0x47, A: 255}
+		return rgb(0xFF, 0x47, 0x47)
 	case domain.PlatformBattleNet:
-		return color.NRGBA{R: 0x14, G: 0x8E, B: 0xFF, A: 255}
+		return rgb(0x14, 0x8E, 0xFF)
 	case domain.PlatformRockstar:
-		return color.NRGBA{R: 0xFC, G: 0xAF, B: 0x17, A: 255}
+		return rgb(0xFC, 0xAF, 0x17)
 	case domain.PlatformRiot:
-		return color.NRGBA{R: 0xD1, G: 0x36, B: 0x39, A: 255}
+		return rgb(0xD1, 0x36, 0x39)
 	case domain.PlatformGamePass:
-		return color.NRGBA{R: 0x10, G: 0x7C, B: 0x10, A: 255}
+		return rgb(0x10, 0x7C, 0x10)
 	case domain.PlatformCustom:
-		return color.NRGBA{R: 0x7A, G: 0x5A, B: 0xF8, A: 255}
+		return rgb(0x7A, 0x5A, 0xF8)
 	default:
-		return color.NRGBA{R: 0x5C, G: 0x5C, B: 0x5C, A: 255}
+		return rgb(0x5C, 0x5C, 0x5C)
 	}
+}
+
+// PlatformPlaceholderColor mirrors C# PlatformBrushes.PlaceholderFor (28% installed / 14% cloud).
+func PlatformPlaceholderColor(p domain.Platform, installed bool) color.NRGBA {
+	c := PlatformColor(p)
+	if installed {
+		c.A = 71 // ~28%
+	} else {
+		c.A = 36 // ~14%
+	}
+	return c
 }
 
 func FontScaleMultiplier(scale domain.UiFontScale) float32 {
@@ -146,8 +229,8 @@ func CoverThumbDimensions(mode domain.CoverQualityMode) (w, h int) {
 	case domain.CoverQualityNone:
 		return 0, 0
 	case domain.CoverQualityHigh:
-		return 220, 330
+		return 240, 348
 	default: // CoverQualityLow
-		return 150, 225
+		return 165, 240
 	}
 }
