@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
+	"strings"
 	"time"
 
 	"gioui.org/app"
@@ -20,34 +22,52 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
-func (a *App) layoutDetailDrawer(gtx layout.Context, w *app.Window, game domain.UnifiedGame, cols []domain.UserCollection, memberCols map[string]struct{}) layout.Dimensions {
-	drawerW := gtx.Dp(310)
-	gtx.Constraints.Min.X = drawerW
-	gtx.Constraints.Max.X = drawerW
+// layoutFloatingDetailDrawer renders Avalonia's right-aligned floating DetailDrawer overlay
+// (340dp wide or adaptive on compact windows, Radius 16, BgPanel, soft left drop shadow).
+func (a *App) layoutFloatingDetailDrawer(gtx layout.Context, w *app.Window, game domain.UnifiedGame, cols []domain.UserCollection, memberCols map[string]struct{}) layout.Dimensions {
+	availW := gtx.Constraints.Max.X
+	availH := gtx.Constraints.Max.Y
+	drawerW := gtx.Dp(340)
+	maxDrawerW := availW - gtx.Dp(24)
+	if maxDrawerW < gtx.Dp(260) {
+		maxDrawerW = availW
+	}
+	if drawerW > maxDrawerW {
+		drawerW = maxDrawerW
+	}
+	if drawerW <= 0 || availH <= 0 {
+		return layout.Dimensions{}
+	}
 
-	paint.FillShape(gtx.Ops, a.pal.DrawerBg, clip.Rect{Max: gtx.Constraints.Max}.Op())
+	return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		// Paint soft left drop shadow outside the drawer edge
+		paintLeftShadow(gtx.Ops, 0, availH, gtx.Dp(28))
 
-	return widget.Border{Color: a.pal.Border, Width: unit.Dp(1)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.UniformInset(unit.Dp(14)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.X = drawerW
+		gtx.Constraints.Max.X = drawerW
+		gtx.Constraints.Min.Y = availH
+		gtx.Constraints.Max.Y = availH
+
+		r := gtx.Dp(RadiusPanelLg)
+		rr := clip.RRect{Rect: image.Rect(0, 0, drawerW, availH), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
+		paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+
+		return layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				// Header
+				// Header row: "Details" + close icon button
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 								lbl := material.Body1(a.theme, i18n.T("Detail"))
 								lbl.Color = a.pal.Text
-								lbl.Font.Weight = font.Bold
+								lbl.Font.Weight = font.SemiBold
 								lbl.TextSize = ScaledSp(15, a.fontScale)
 								return lbl.Layout(gtx)
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnCloseDetail, "X")
-								btn.Background = a.pal.SurfaceAlt
-								btn.Color = a.pal.Text
-								btn.TextSize = ScaledSp(12, a.fontScale)
-								btn.Inset = layout.UniformInset(unit.Dp(6))
-								return btn.Layout(gtx)
+								return a.avaloniaIconBtn(gtx, &a.btnCloseDetail, IconClose, color.NRGBA{}, a.pal.Muted, unit.Dp(32))
 							}),
 						)
 					})
@@ -68,50 +88,85 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 	if game.IsInstalled {
 		actionLabel = i18n.T("Play")
 	}
-	favLabel := i18n.T("Favorite")
-	if game.IsFavorite {
-		favLabel = "* " + i18n.T("Favorites")
-	}
 	statusText := i18n.T("NotInstalled")
 	if game.IsInstalled {
 		statusText = i18n.T("Installed")
 	}
 
 	children := []layout.FlexChild{
-		// Cover preview
+		// Cover preview framed in cover-frame-lg (200x300, Radius 12)
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				cw, ch := gtx.Dp(180), gtx.Dp(270)
+			return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				cw, ch := gtx.Dp(200), gtx.Dp(300)
+				if gtx.Constraints.Max.X < cw {
+					cw = gtx.Constraints.Max.X
+					ch = int(float64(cw) * 1.5)
+				}
 				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					gtx.Constraints = layout.Exact(image.Pt(cw, ch))
+					r := gtx.Dp(RadiusCover)
+					rr := clip.RRect{Rect: image.Rect(0, 0, cw, ch), NW: r, NE: r, SW: r, SE: r}
+					st := rr.Push(gtx.Ops)
+					paint.FillShape(gtx.Ops, a.pal.BgCover, clip.Rect{Max: image.Pt(cw, ch)}.Op())
 					if imgOp, ok := a.ensureCoverLoaded(game, w, true); ok {
-						return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
+						widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
+					} else {
+						paint.FillShape(gtx.Ops, PlatformPlaceholderColor(game.Platform, game.IsInstalled), clip.Rect{Max: image.Pt(cw, ch)}.Op())
+						lbl := material.Caption(a.theme, game.Platform.Label())
+						lbl.Color = a.pal.Muted
+						lbl.TextSize = ScaledSp(12, a.fontScale)
+						layout.Center.Layout(gtx, lbl.Layout)
 					}
-					paint.FillShape(gtx.Ops, a.pal.SurfaceAlt, clip.RRect{
-						Rect: image.Rect(0, 0, cw, ch), SE: 8, SW: 8, NW: 8, NE: 8,
-					}.Op(gtx.Ops))
-					lbl := material.Caption(a.theme, game.Platform.Label())
-					lbl.Color = a.pal.Muted
-					return layout.Center.Layout(gtx, lbl.Layout)
+					if !game.IsInstalled {
+						paint.FillShape(gtx.Ops, a.pal.OverlayDim, clip.Rect{Max: image.Pt(cw, ch)}.Op())
+					}
+					st.Pop()
+					return layout.Dimensions{Size: image.Pt(cw, ch)}
 				})
+			})
+		}),
+		// Platform badge + optional "Also on" badge
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				badges := []layout.FlexChild{
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaBadge(gtx, PlatformColor(game.Platform), a.pal.TextOnCover, game.Platform.Label())
+					}),
+				}
+				if len(game.AlternateListings) > 0 {
+					var names []string
+					for _, alt := range game.AlternateListings {
+						names = append(names, alt.Platform.Label())
+					}
+					badges = append(badges,
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, "+"+strings.Join(names, ", "))
+						}),
+					)
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, badges...)
 			})
 		}),
 		// Title
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.H6(a.theme, game.Title)
 			lbl.Color = a.pal.Text
-			lbl.Font.Weight = font.Bold
+			lbl.Font.Weight = font.SemiBold
 			lbl.TextSize = ScaledSp(16, a.fontScale)
-			return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+			lbl.MaxLines = 2
+			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 		}),
-		// Platform badge + install status + playtime
+		// Status + Playtime line
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			meta := fmt.Sprintf("%s  ·  %s  ·  %.1fh", game.Platform.Label(), statusText, float64(game.PlaytimeMinutes)/60.0)
-			if len(game.AlternateListings) > 0 {
-				meta += fmt.Sprintf(" (+%d)", len(game.AlternateListings))
+			meta := statusText
+			if game.PlaytimeMinutes > 0 {
+				h := game.PlaytimeMinutes / 60
+				m := game.PlaytimeMinutes % 60
+				meta = fmt.Sprintf("%s  ·  %s", statusText, i18n.T("PlaytimePlayed", h, m))
 			}
 			lbl := material.Caption(a.theme, meta)
-			lbl.Color = PlatformColor(game.Platform)
+			lbl.Color = a.pal.Muted
 			lbl.TextSize = ScaledSp(12, a.fontScale)
 			return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 		}),
@@ -122,106 +177,89 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 			lbl := material.Caption(a.theme, game.InstallPath)
 			lbl.Color = a.pal.Muted
 			lbl.TextSize = ScaledSp(11, a.fontScale)
-			return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
+			lbl.MaxLines = 2
+			return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, lbl.Layout)
 		}))
 	}
 
-	// Primary action row: Launch/Install + Favorite
+	// Primary action row: Launch/Install + Favorite icon button
 	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+		return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnLaunch, actionLabel)
-					btn.Background = a.pal.Success
-					btn.Color = DarkPalette.Text
-					btn.TextSize = ScaledSp(13, a.fontScale)
-					return btn.Layout(gtx)
+					return a.avaloniaPrimaryBtn(gtx, &a.btnLaunch, actionLabel)
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnToggleFav, favLabel)
+					icon := IconHeartOutline
+					col := a.pal.Muted
+					bg := a.pal.SurfaceAlt
 					if game.IsFavorite {
-						btn.Background = a.pal.Warning
-						btn.Color = DarkPalette.Bg
-					} else {
-						btn.Background = a.pal.SurfaceAlt
-						btn.Color = a.pal.Text
+						icon = IconHeart
+						col = a.pal.Favorite
 					}
-					btn.TextSize = ScaledSp(12, a.fontScale)
-					return btn.Layout(gtx)
+					return a.avaloniaIconBtn(gtx, &a.btnToggleFav, icon, bg, col, unit.Dp(36))
 				}),
 			)
 		})
 	}))
 
-	// Multi-store switch button if grouped across multiple platforms
-	if len(game.AlternateListings) > 0 {
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				btn := material.Button(a.theme, &a.btnChooseStore, fmt.Sprintf("Other Stores (%d)", len(game.AlternateListings)+1))
-				btn.Background = a.pal.SurfaceAlt
-				btn.Color = a.pal.Text
-				btn.TextSize = ScaledSp(12, a.fontScale)
-				return btn.Layout(gtx)
-			})
-		}))
-	}
-
-	// Open install folder
-	if game.InstallPath != "" {
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				btn := material.Button(a.theme, &a.btnOpenFolder, i18n.T("OpenInstallFolder"))
-				btn.Background = a.pal.SurfaceAlt
-				btn.Color = a.pal.Text
-				btn.TextSize = ScaledSp(12, a.fontScale)
-				return btn.Layout(gtx)
-			})
-		}))
-	}
-
-	// Custom cover actions
+	// Subtle divider
 	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			btn := material.Button(a.theme, &a.btnChangeCover, i18n.T("ChangeCover"))
-			btn.Background = a.pal.SurfaceAlt
-			btn.Color = a.pal.Text
-			btn.TextSize = ScaledSp(12, a.fontScale)
-			return btn.Layout(gtx)
+		return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			h := gtx.Dp(1)
+			paint.FillShape(gtx.Ops, a.pal.Border, clip.Rect{Max: image.Pt(gtx.Constraints.Max.X, h)}.Op())
+			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, h)}
 		})
 	}))
+
+	// Quiet action rows matching Avalonia DetailDrawer
+	if len(game.AlternateListings) > 0 {
+		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return a.avaloniaQuietBtn(gtx, &a.btnChooseStore, fmt.Sprintf("%s (%d)", i18n.T("ChooseInstallStoreTitle"), len(game.AlternateListings)+1), a.pal.TextSidebar)
+			})
+		}))
+	}
+
+	if game.InstallPath != "" {
+		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return a.avaloniaQuietBtn(gtx, &a.btnOpenFolder, i18n.T("OpenInstallFolder"), a.pal.TextSidebar)
+			})
+		}))
+	}
+
+	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return a.avaloniaQuietBtn(gtx, &a.btnChangeCover, i18n.T("ChangeCover"), a.pal.TextSidebar)
+		})
+	}))
+
 	if game.HasCustomCover {
 		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				btn := material.Button(a.theme, &a.btnResetCover, i18n.T("ResetCover"))
-				btn.Background = a.pal.SurfaceAlt
-				btn.Color = a.pal.Muted
-				btn.TextSize = ScaledSp(12, a.fontScale)
-				return btn.Layout(gtx)
+			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return a.avaloniaQuietBtn(gtx, &a.btnResetCover, i18n.T("ResetCover"), a.pal.Muted)
 			})
 		}))
 	}
 
-	// Delete custom game
 	if game.Platform == domain.PlatformCustom {
 		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				btn := material.Button(a.theme, &a.btnDeleteCustom, i18n.T("RemoveCustomGame"))
-				btn.Background = a.pal.Danger
-				btn.Color = DarkPalette.Text
-				btn.TextSize = ScaledSp(12, a.fontScale)
-				return btn.Layout(gtx)
+			return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return a.avaloniaQuietBtn(gtx, &a.btnDeleteCustom, i18n.T("RemoveFromLibrary"), a.pal.Danger)
 			})
 		}))
 	}
 
-	// User collections membership toggles
+	// User collections membership checkboxes
 	if len(cols) > 0 {
 		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Caption(a.theme, i18n.T("AddToCollection"))
+			lbl := material.Caption(a.theme, strings.ToUpper(i18n.T("Collections")))
 			lbl.Color = a.pal.Muted
+			lbl.Font.Weight = font.SemiBold
 			lbl.TextSize = ScaledSp(11, a.fontScale)
-			return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 		}))
 		for i, col := range cols {
 			if i >= len(a.detailColClicks) {
@@ -230,24 +268,8 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 			idx := i
 			c := col
 			_, isMember := memberCols[c.Id]
-			prefix := "[ ] "
-			if isMember {
-				prefix = "[x] "
-			}
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.detailColClicks[idx], prefix+c.Name)
-					if isMember {
-						btn.Background = a.pal.Accent
-						btn.Color = DarkPalette.Text
-					} else {
-						btn.Background = a.pal.SurfaceAlt
-						btn.Color = a.pal.Text
-					}
-					btn.TextSize = ScaledSp(12, a.fontScale)
-					btn.Inset = layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5), Left: unit.Dp(8), Right: unit.Dp(8)}
-					return btn.Layout(gtx)
-				})
+				return a.avaloniaCheckRow(gtx, &a.detailColClicks[idx], c.Name, isMember)
 			}))
 		}
 	}
@@ -258,7 +280,7 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 func (a *App) pickAndSetCustomCover(w *app.Window, game domain.UnifiedGame) {
 	go func() {
 		filePath, ok := winapi.OpenFileDialog(
-			i18n.T("ChangeCover"),
+			i18n.T("ChangeCoverDialogTitle"),
 			"Image Files (*.jpg;*.jpeg;*.png;*.webp)", "*.jpg;*.jpeg;*.png;*.webp",
 			"All Files (*.*)", "*.*",
 		)
@@ -269,7 +291,7 @@ func (a *App) pickAndSetCustomCover(w *app.Window, game domain.UnifiedGame) {
 		err := a.svc.SetCustomCover(&gCopy, filePath)
 		a.mu.Lock()
 		if err != nil {
-			a.statusMsg = "Cover error: " + err.Error()
+			a.statusMsg = i18n.T("CoverUpdateFailedDetail", err.Error())
 		} else {
 			delete(a.imageOps, gCopy.Id)
 			delete(a.failedImg, gCopy.Id)
@@ -280,7 +302,7 @@ func (a *App) pickAndSetCustomCover(w *app.Window, game domain.UnifiedGame) {
 				}
 			}
 			a.rebuildGroupedAndFilterLocked()
-			a.statusMsg = "Updated custom cover for " + gCopy.Title
+			a.statusMsg = i18n.T("CoverUpdated", gCopy.Title)
 		}
 		a.mu.Unlock()
 		w.Invalidate()
@@ -296,7 +318,7 @@ func (a *App) resetCustomCoverAsync(w *app.Window, game domain.UnifiedGame) {
 
 		a.mu.Lock()
 		if err != nil {
-			a.statusMsg = "Reset cover error: " + err.Error()
+			a.statusMsg = i18n.T("CoverUpdateFailedDetail", err.Error())
 		} else {
 			delete(a.imageOps, gCopy.Id)
 			delete(a.failedImg, gCopy.Id)
@@ -307,7 +329,11 @@ func (a *App) resetCustomCoverAsync(w *app.Window, game domain.UnifiedGame) {
 				}
 			}
 			a.rebuildGroupedAndFilterLocked()
-			a.statusMsg = "Reset cover for " + gCopy.Title
+			if newPath == "" {
+				a.statusMsg = i18n.T("CoverResetNoReplacement", gCopy.Title)
+			} else {
+				a.statusMsg = i18n.T("CoverReset", gCopy.Title)
+			}
 		}
 		a.mu.Unlock()
 		w.Invalidate()

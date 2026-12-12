@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,7 +41,7 @@ import (
 )
 
 const (
-	pageSize          = 24
+	defaultPageSize   = 24
 	maxSidebarCols    = 32
 	maxStoreChoices   = 12
 	maxInstalledProgs = 120
@@ -101,16 +103,31 @@ type App struct {
 	updateInstalling bool
 
 	// Filter / layout / pagination state
-	viewKind       domain.LibraryViewKind
-	selectedColID  string
-	selectedPlat   *domain.Platform
-	sortOpt        domain.SortOption
-	viewMode       domain.LibraryViewMode
-	cardSize       float64
-	coverQuality   domain.CoverQualityMode
-	page           int
-	selectedGameID string
-	lastSearch     string
+	viewKind                domain.LibraryViewKind
+	selectedColID           string
+	selectedPlat            *domain.Platform
+	sortOpt                 domain.SortOption
+	viewMode                domain.LibraryViewMode
+	cardSize                float64
+	coverQuality            domain.CoverQualityMode
+	page                    int
+	currentPageSize         int
+	gridMetrics             GridMetrics
+	lastViewportW           float64
+	lastViewportH           float64
+	lastCardSizeForMetrics  float64
+	lastViewModeForMetrics  domain.LibraryViewMode
+	selectedGameID          string
+	detailOpen              bool
+	compactSidebarOpen      bool
+	sortDropdownOpen        bool
+	cardSizePopoverOpen     bool
+	lastCardClickID         string
+	lastCardClickAt         time.Time
+	lastSearch              string
+	favCount                int
+	installedCount          int
+	colCounts               map[string]int
 
 	// Modal state
 	colNameEditor    widget.Editor
@@ -133,44 +150,54 @@ type App struct {
 	settingsList     widget.List
 
 	// Main widgets
-	searchEditor    widget.Editor
-	sidebarList     widget.List
-	gridList        widget.List
-	detailList      widget.List
-	dialogList      widget.List
-	cardClicks      []widget.Clickable
-	btnAll          widget.Clickable
-	btnFav          widget.Clickable
-	btnInst         widget.Clickable
-	btnNewCol       widget.Clickable
-	btnDelCol       widget.Clickable
-	btnRenameCol    widget.Clickable
-	btnRefresh      widget.Clickable
-	btnConsoleMode  widget.Clickable
-	btnSettings     widget.Clickable
-	btnAddCustom    widget.Clickable
-	btnGridView     widget.Clickable
-	btnListView     widget.Clickable
-	btnCardSmaller  widget.Clickable
-	btnCardLarger   widget.Clickable
-	btnPrevPage     widget.Clickable
-	btnNextPage     widget.Clickable
-	btnSort         widget.Clickable
-	btnCloseDetail  widget.Clickable
-	btnLaunch       widget.Clickable
-	btnToggleFav    widget.Clickable
-	btnChooseStore  widget.Clickable
-	btnOpenFolder   widget.Clickable
-	btnChangeCover  widget.Clickable
-	btnResetCover   widget.Clickable
-	btnDeleteCustom widget.Clickable
-	btnUpdateNow    widget.Clickable
-	btnUpdateLater  widget.Clickable
-	platBtns        [11]widget.Clickable
-	colBtns         [maxSidebarCols]widget.Clickable
-	detailColClicks [maxSidebarCols]widget.Clickable
-	storeChoiceBtns [maxStoreChoices]widget.Clickable
-	progPickBtns    [maxInstalledProgs]widget.Clickable
+	searchEditor       widget.Editor
+	sidebarList        widget.List
+	gridList           widget.List
+	detailList         widget.List
+	dialogList         widget.List
+	cardClicks         []widget.Clickable
+	cardPlayClicks     []widget.Clickable
+	cardFavClicks      []widget.Clickable
+	cardManageClicks   []widget.Clickable
+	cardSizeSlider     widget.Float
+	btnSidebarToggle   widget.Clickable
+	btnSearchClear     widget.Clickable
+	btnHeaderFav       widget.Clickable
+	btnCardSizeToggle  widget.Clickable
+	btnOverlayDismiss  widget.Clickable
+	sortOptionBtns     [6]widget.Clickable
+	btnAll             widget.Clickable
+	btnFav             widget.Clickable
+	btnInst            widget.Clickable
+	btnNewCol          widget.Clickable
+	btnDelCol          widget.Clickable
+	btnRenameCol       widget.Clickable
+	btnRefresh         widget.Clickable
+	btnConsoleMode     widget.Clickable
+	btnSettings        widget.Clickable
+	btnAddCustom       widget.Clickable
+	btnGridView        widget.Clickable
+	btnListView        widget.Clickable
+	btnCardSmaller     widget.Clickable
+	btnCardLarger      widget.Clickable
+	btnPrevPage        widget.Clickable
+	btnNextPage        widget.Clickable
+	btnSort            widget.Clickable
+	btnCloseDetail     widget.Clickable
+	btnLaunch          widget.Clickable
+	btnToggleFav       widget.Clickable
+	btnChooseStore     widget.Clickable
+	btnOpenFolder      widget.Clickable
+	btnChangeCover     widget.Clickable
+	btnResetCover      widget.Clickable
+	btnDeleteCustom    widget.Clickable
+	btnUpdateNow       widget.Clickable
+	btnUpdateLater     widget.Clickable
+	platBtns           [11]widget.Clickable
+	colBtns            [maxSidebarCols]widget.Clickable
+	detailColClicks    [maxSidebarCols]widget.Clickable
+	storeChoiceBtns    [maxStoreChoices]widget.Clickable
+	progPickBtns       [maxInstalledProgs]widget.Clickable
 
 	// Settings & modal buttons
 	btnModalCancel        widget.Clickable
@@ -215,26 +242,33 @@ func NewApp(svc *library.Service) *App {
 	applyThemePalette(th, pal)
 
 	a := &App{
-		svc:           svc,
-		theme:         th,
-		pal:           pal,
-		fontScale:     cur.UiFontScale,
-		decodeSem:     make(chan struct{}, 2),
-		discordIPC:    winapi.NewDiscordIPC(),
-		memberships:   make(map[string]map[string]struct{}),
-		platformCount: make(map[domain.Platform]int),
-		imageOps:      make(map[string]paint.ImageOp, pageSize),
-		loadingImg:    make(map[string]bool),
-		failedImg:     make(map[string]bool),
-		viewKind:      domain.ViewAllGames,
-		sortOpt:       domain.SortTitleAsc,
-		viewMode:      cur.LibraryViewMode,
-		cardSize:      ClampCardSize(cur.GridCardSize),
-		coverQuality:  cur.CoverQualityMode,
-		cardClicks:    make([]widget.Clickable, pageSize),
-		memSnap:       winapi.CaptureMemorySnapshot(),
-		showDevUI:     os.Getenv("OPENGAMEHUB_DEV") == "1",
+		svc:              svc,
+		theme:            th,
+		pal:              pal,
+		fontScale:        cur.UiFontScale,
+		decodeSem:        make(chan struct{}, 2),
+		discordIPC:       winapi.NewDiscordIPC(),
+		memberships:      make(map[string]map[string]struct{}),
+		platformCount:    make(map[domain.Platform]int),
+		colCounts:        make(map[string]int),
+		imageOps:         make(map[string]paint.ImageOp, defaultPageSize),
+		loadingImg:       make(map[string]bool),
+		failedImg:        make(map[string]bool),
+		viewKind:         domain.ViewAllGames,
+		sortOpt:          domain.SortTitleAsc,
+		viewMode:         cur.LibraryViewMode,
+		cardSize:         ClampCardSize(cur.GridCardSize),
+		coverQuality:     cur.CoverQualityMode,
+		currentPageSize:  defaultPageSize,
+		gridMetrics:      CalculateGridMetrics(960, 620, ClampCardSize(cur.GridCardSize)),
+		cardClicks:       make([]widget.Clickable, defaultPageSize),
+		cardPlayClicks:   make([]widget.Clickable, defaultPageSize),
+		cardFavClicks:    make([]widget.Clickable, defaultPageSize),
+		cardManageClicks: make([]widget.Clickable, defaultPageSize),
+		memSnap:          winapi.CaptureMemorySnapshot(),
+		showDevUI:        os.Getenv("OPENGAMEHUB_DEV") == "1",
 	}
+	a.cardSizeSlider.Value = float32((a.cardSize - MinCardSize) / (MaxCardSize - MinCardSize))
 	a.searchEditor.SingleLine = true
 	a.searchEditor.Submit = true
 	a.colNameEditor.SingleLine = true
@@ -281,7 +315,7 @@ func (a *App) LoadInitial() {
 	}
 	a.sortOpt = library.ResolveDefaultSort(games)
 	a.rebuildGroupedAndFilterLocked()
-	a.statusMsg = fmt.Sprintf("%d %s", len(a.allGames), i18n.T("AllGames"))
+	a.statusMsg = i18n.T("GamesInLibrary", len(a.allGames))
 	a.memSnap = winapi.CaptureMemorySnapshot()
 }
 
@@ -298,7 +332,7 @@ func (a *App) Run(opts RunOptions) error {
 	w.Option(
 		app.Title("OpenGameHUB"),
 		app.Size(unit.Dp(1280), unit.Dp(800)),
-		app.MinSize(unit.Dp(960), unit.Dp(620)),
+		app.MinSize(unit.Dp(640), unit.Dp(480)),
 	)
 
 	stopTicker := make(chan struct{})
@@ -444,6 +478,12 @@ func (a *App) handleKeyEvents(gtx layout.Context, w *app.Window) {
 		case HotkeyDismiss:
 			if a.activeModal != modalNone {
 				a.activeModal = modalNone
+			} else if a.sortDropdownOpen || a.cardSizePopoverOpen || a.compactSidebarOpen {
+				a.sortDropdownOpen = false
+				a.cardSizePopoverOpen = false
+				a.compactSidebarOpen = false
+			} else if a.detailOpen {
+				a.detailOpen = false
 			} else {
 				switch ResolveDismiss(hkCtx.SearchFocused, a.lastSearch != "", a.selectedGameID != "") {
 				case DismissClearSearch:
@@ -507,21 +547,48 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 		return
 	}
 
+	if a.btnOverlayDismiss.Clicked(gtx) {
+		a.sortDropdownOpen = false
+		a.cardSizePopoverOpen = false
+		a.compactSidebarOpen = false
+	}
+	if a.btnSidebarToggle.Clicked(gtx) {
+		a.compactSidebarOpen = !a.compactSidebarOpen
+		a.sortDropdownOpen = false
+		a.cardSizePopoverOpen = false
+	}
+	if a.btnSearchClear.Clicked(gtx) {
+		a.searchEditor.SetText("")
+		a.lastSearch = ""
+		a.page = 0
+		a.applyFilterLocked()
+	}
+	if a.btnHeaderFav.Clicked(gtx) {
+		if sel := a.selectedGameLocked(); sel != nil {
+			a.toggleFavoriteLocked(*sel)
+		} else {
+			a.statusMsg = i18n.T("FavoriteNeedsSelection")
+		}
+	}
+
 	if a.btnAll.Clicked(gtx) {
 		a.viewKind = domain.ViewAllGames
 		a.selectedColID = ""
+		a.compactSidebarOpen = false
 		a.page = 0
 		a.applyFilterLocked()
 	}
 	if a.btnFav.Clicked(gtx) {
 		a.viewKind = domain.ViewFavorites
 		a.selectedColID = ""
+		a.compactSidebarOpen = false
 		a.page = 0
 		a.applyFilterLocked()
 	}
 	if a.btnInst.Clicked(gtx) {
 		a.viewKind = domain.ViewInstalled
 		a.selectedColID = ""
+		a.compactSidebarOpen = false
 		a.page = 0
 		a.applyFilterLocked()
 	}
@@ -530,6 +597,7 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 		if i < len(a.colBtns) && a.colBtns[i].Clicked(gtx) {
 			a.viewKind = domain.ViewUserCollection
 			a.selectedColID = a.collections[i].Id
+			a.compactSidebarOpen = false
 			a.page = 0
 			a.applyFilterLocked()
 		}
@@ -565,6 +633,7 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 				p := domain.Platform(i)
 				a.selectedPlat = &p
 			}
+			a.compactSidebarOpen = false
 			a.page = 0
 			a.applyFilterLocked()
 		}
@@ -577,32 +646,61 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 	}
 
 	if a.btnSort.Clicked(gtx) {
-		a.sortOpt = (a.sortOpt + 1) % 6
-		a.page = 0
-		a.applyFilterLocked()
+		a.sortDropdownOpen = !a.sortDropdownOpen
+		a.cardSizePopoverOpen = false
+	}
+	for i := 0; i < len(a.sortOptionBtns); i++ {
+		if a.sortOptionBtns[i].Clicked(gtx) {
+			a.sortOpt = domain.SortOption(i)
+			a.sortDropdownOpen = false
+			a.page = 0
+			a.applyFilterLocked()
+		}
 	}
 	if a.btnGridView.Clicked(gtx) {
 		a.setViewModeLocked(domain.ViewModeGrid)
 	}
 	if a.btnListView.Clicked(gtx) {
 		a.setViewModeLocked(domain.ViewModeList)
+		a.cardSizePopoverOpen = false
+	}
+	if a.btnCardSizeToggle.Clicked(gtx) {
+		a.cardSizePopoverOpen = !a.cardSizePopoverOpen
+		a.sortDropdownOpen = false
+	}
+	if a.cardSizeSlider.Update(gtx) {
+		raw := MinCardSize + float64(a.cardSizeSlider.Value)*(MaxCardSize-MinCardSize)
+		next := ClampCardSize(math.Round(raw))
+		if next != a.cardSize {
+			a.cardSize = next
+			a.persistDisplayPrefsLocked()
+		}
 	}
 	if a.btnCardSmaller.Clicked(gtx) {
-		a.cardSize = ClampCardSize(a.cardSize - 20)
+		a.cardSize = ClampCardSize(a.cardSize - 16)
+		a.cardSizeSlider.Value = float32((a.cardSize - MinCardSize) / (MaxCardSize - MinCardSize))
 		a.persistDisplayPrefsLocked()
 	}
 	if a.btnCardLarger.Clicked(gtx) {
-		a.cardSize = ClampCardSize(a.cardSize + 20)
+		a.cardSize = ClampCardSize(a.cardSize + 16)
+		a.cardSizeSlider.Value = float32((a.cardSize - MinCardSize) / (MaxCardSize - MinCardSize))
 		a.persistDisplayPrefsLocked()
 	}
 	if a.btnConsoleMode.Clicked(gtx) {
+		a.sortDropdownOpen = false
+		a.cardSizePopoverOpen = false
+		a.compactSidebarOpen = false
 		a.enterConsoleModeLocked(w)
 		return
 	}
 	if a.btnSettings.Clicked(gtx) {
+		a.sortDropdownOpen = false
+		a.cardSizePopoverOpen = false
 		a.openSettingsModalLocked()
 	}
 	if a.btnAddCustom.Clicked(gtx) {
+		a.sortDropdownOpen = false
+		a.cardSizePopoverOpen = false
 		a.openAddCustomGameModalLocked()
 	}
 
@@ -627,19 +725,45 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 
 	if a.btnRefresh.Clicked(gtx) && !a.refreshing {
 		a.refreshing = true
-		a.statusMsg = i18n.T("ScanningLibrary")
+		a.statusMsg = i18n.T("ScanningLaunchers")
 		go a.runRefreshAsync(w)
 	}
 
-	pageGames := a.currentPageGamesLocked()
-	for i := range pageGames {
+	renderGames := a.currentRenderGamesLocked()
+	for i := range renderGames {
+		g := renderGames[i]
+		if i < len(a.cardPlayClicks) && a.cardPlayClicks[i].Clicked(gtx) {
+			a.selectedGameID = g.Id
+			a.launchGameFromUI(w, g)
+			continue
+		}
+		if i < len(a.cardFavClicks) && a.cardFavClicks[i].Clicked(gtx) {
+			a.selectedGameID = g.Id
+			a.toggleFavoriteLocked(g)
+			continue
+		}
+		if i < len(a.cardManageClicks) && a.cardManageClicks[i].Clicked(gtx) {
+			a.selectedGameID = g.Id
+			a.detailOpen = true
+			continue
+		}
 		if i < len(a.cardClicks) && a.cardClicks[i].Clicked(gtx) {
-			a.selectedGameID = pageGames[i].Id
+			now := time.Now()
+			if a.lastCardClickID == g.Id && now.Sub(a.lastCardClickAt) <= 400*time.Millisecond {
+				a.lastCardClickID = ""
+				a.selectedGameID = g.Id
+				a.launchGameFromUI(w, g)
+			} else {
+				a.lastCardClickID = g.Id
+				a.lastCardClickAt = now
+				a.selectedGameID = g.Id
+				a.detailOpen = true
+			}
 		}
 	}
 
 	if a.btnCloseDetail.Clicked(gtx) {
-		a.selectedGameID = ""
+		a.detailOpen = false
 	}
 
 	if sel := a.selectedGameLocked(); sel != nil {
@@ -840,10 +964,24 @@ func (a *App) reloadCollectionsLocked() {
 func (a *App) rebuildGroupedAndFilterLocked() {
 	a.allGames = library.GroupByTitle(a.rawGames)
 	clear(a.platformCount)
+	clear(a.colCounts)
+	a.favCount = 0
+	a.installedCount = 0
 	for _, g := range a.allGames {
 		a.platformCount[g.Platform]++
 		for _, alt := range g.AlternateListings {
 			a.platformCount[alt.Platform]++
+		}
+		if g.IsFavorite {
+			a.favCount++
+		}
+		if g.IsInstalled {
+			a.installedCount++
+		}
+		if cols, ok := a.memberships[g.Id]; ok {
+			for cid := range cols {
+				a.colCounts[cid]++
+			}
 		}
 	}
 	a.applyFilterLocked()
@@ -896,22 +1034,109 @@ func (a *App) applyFilterLocked() {
 	a.pruneCoverOpsLocked()
 }
 
+func (a *App) effectivePageSizeLocked() int {
+	if a.currentPageSize > 0 {
+		return a.currentPageSize
+	}
+	return defaultPageSize
+}
+
+func (a *App) ensureCardClickCapacityLocked(need int) {
+	if need <= len(a.cardClicks) {
+		return
+	}
+	grow := func(s []widget.Clickable) []widget.Clickable {
+		extra := make([]widget.Clickable, need-len(s))
+		return append(s, extra...)
+	}
+	a.cardClicks = grow(a.cardClicks)
+	a.cardPlayClicks = grow(a.cardPlayClicks)
+	a.cardFavClicks = grow(a.cardFavClicks)
+	a.cardManageClicks = grow(a.cardManageClicks)
+}
+
+func (a *App) updateViewportMetricsLocked(vpW, vpH float64) {
+	if vpW <= 0 || vpH <= 0 {
+		return
+	}
+	if math.Abs(vpW-a.lastViewportW) < 2 &&
+		math.Abs(vpH-a.lastViewportH) < 2 &&
+		a.cardSize == a.lastCardSizeForMetrics &&
+		a.viewMode == a.lastViewModeForMetrics {
+		return
+	}
+	a.lastViewportW = vpW
+	a.lastViewportH = vpH
+	a.lastCardSizeForMetrics = a.cardSize
+	a.lastViewModeForMetrics = a.viewMode
+
+	var nextPageSize, nextRenderCount int
+	if a.viewMode == domain.ViewModeList {
+		nextPageSize = ListPageSizeFromHeight(vpH)
+		nextRenderCount = nextPageSize
+	} else {
+		m := CalculateGridMetrics(vpW, vpH, a.cardSize)
+		a.gridMetrics = m
+		nextPageSize = m.PageSize
+		nextRenderCount = m.RenderCount
+	}
+	if nextPageSize < 1 {
+		nextPageSize = 1
+	}
+	if nextRenderCount < nextPageSize {
+		nextRenderCount = nextPageSize
+	}
+	a.ensureCardClickCapacityLocked(nextRenderCount)
+	if nextPageSize != a.currentPageSize {
+		a.currentPageSize = nextPageSize
+		if tp := a.totalPagesLocked(); a.page >= tp {
+			a.page = tp - 1
+		}
+		if a.page < 0 {
+			a.page = 0
+		}
+		a.pruneCoverOpsLocked()
+	}
+}
+
 func (a *App) totalPagesLocked() int {
+	ps := a.effectivePageSizeLocked()
 	if len(a.filtered) == 0 {
 		return 1
 	}
-	return (len(a.filtered) + pageSize - 1) / pageSize
+	return (len(a.filtered) + ps - 1) / ps
 }
 
 func (a *App) currentPageGamesLocked() []domain.UnifiedGame {
-	start := a.page * pageSize
+	ps := a.effectivePageSizeLocked()
+	start := a.page * ps
 	if start >= len(a.filtered) {
 		return nil
 	}
-	end := start + pageSize
+	end := start + ps
 	if end > len(a.filtered) {
 		end = len(a.filtered)
 	}
+	return a.filtered[start:end]
+}
+
+// currentRenderGamesLocked returns the visible cards for the current page, including any
+// partially-visible preview row in Grid mode (matching Avalonia LibraryGridMetrics.RenderCount).
+func (a *App) currentRenderGamesLocked() []domain.UnifiedGame {
+	ps := a.effectivePageSizeLocked()
+	start := a.page * ps
+	if start >= len(a.filtered) {
+		return nil
+	}
+	count := ps
+	if a.viewMode == domain.ViewModeGrid && a.gridMetrics.RenderCount > count {
+		count = a.gridMetrics.RenderCount
+	}
+	end := start + count
+	if end > len(a.filtered) {
+		end = len(a.filtered)
+	}
+	a.ensureCardClickCapacityLocked(end - start)
 	return a.filtered[start:end]
 }
 
@@ -933,8 +1158,9 @@ func (a *App) selectedGameLocked() *domain.UnifiedGame {
 }
 
 func (a *App) pruneCoverOpsLocked() {
-	keep := make(map[string]struct{}, pageSize+1)
-	for _, g := range a.currentPageGamesLocked() {
+	visible := a.currentRenderGamesLocked()
+	keep := make(map[string]struct{}, len(visible)+1)
+	for _, g := range visible {
 		keep[g.Id] = struct{}{}
 	}
 	if a.selectedGameID != "" {
@@ -1042,6 +1268,31 @@ func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
 	showDev := a.showDevUI
 	mem := a.memSnap
 	loadedCovers := len(a.imageOps)
+	refreshing := a.refreshing
+	ver := a.appVersion
+	updateBanner := a.updateBannerOpen && a.pendingUpdate != nil
+	updateInstalling := a.updateInstalling
+	var pendingTag string
+	if a.pendingUpdate != nil {
+		pendingTag = a.pendingUpdate.TagName
+	}
+	var selGame *domain.UnifiedGame
+	var selMemberCols map[string]struct{}
+	if g := a.selectedGameLocked(); g != nil {
+		gc := *g
+		selGame = &gc
+		selMemberCols = make(map[string]struct{})
+		for cid := range a.memberships[gc.Id] {
+			selMemberCols[cid] = struct{}{}
+		}
+	}
+	detailOpen := a.detailOpen && selGame != nil
+	compactSidebarOpen := a.compactSidebarOpen
+	sortDropdownOpen := a.sortDropdownOpen
+	cardSizePopoverOpen := a.cardSizePopoverOpen
+	cols := append([]domain.UserCollection(nil), a.collections...)
+	cardSize := a.cardSize
+	sortOpt := a.sortOpt
 	a.mu.Unlock()
 
 	if consoleActive {
@@ -1062,18 +1313,121 @@ func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
 		)
 	}
 
+	pxPerDp := float64(gtx.Metric.PxPerDp)
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	winW := float64(gtx.Constraints.Max.X) / pxPerDp
+	tier := ResolveLayoutTier(int(winW))
+
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.X = gtx.Dp(224)
-					gtx.Constraints.Max.X = gtx.Dp(224)
-					return a.layoutSidebar(gtx)
-				}),
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutMain(gtx, w)
-				}),
-			)
+			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(16), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				var rows []layout.FlexChild
+
+				// Row 0: Global Avalonia Header
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return a.layoutGlobalHeader(gtx, tier, winW, selGame, refreshing, ver)
+					})
+				}))
+
+				// Row 1: Update Banner
+				if updateBanner {
+					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.layoutUpdateBanner(gtx, pendingTag, updateInstalling)
+					}))
+				}
+
+				// Row 2: Refresh Progress Bar (3dp)
+				if refreshing {
+					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaProgressBar(gtx, unit.Dp(3), -1)
+						})
+					}))
+				}
+
+				// Row 3: Body (Sidebar + Main Area) + Floating Overlays
+				rows = append(rows, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return layout.Stack{}.Layout(gtx,
+						layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+							var bodyCols []layout.FlexChild
+							if tier != TierCompact {
+								sideW := unit.Dp(228)
+								gapW := unit.Dp(16)
+								if tier == TierMedium {
+									sideW = unit.Dp(196)
+									gapW = unit.Dp(12)
+								}
+								bodyCols = append(bodyCols,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										wPx := gtx.Dp(sideW)
+										gtx.Constraints.Min.X = wPx
+										gtx.Constraints.Max.X = wPx
+										return a.layoutSidebar(gtx, false)
+									}),
+									layout.Rigid(layout.Spacer{Width: gapW}.Layout),
+								)
+							}
+							bodyCols = append(bodyCols, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return a.layoutMain(gtx, w, tier)
+							}))
+							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx, bodyCols...)
+						}),
+						// Dismiss layer for active popovers / compact sidebar
+						layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+							if !sortDropdownOpen && !cardSizePopoverOpen && !(tier == TierCompact && compactSidebarOpen) {
+								return layout.Dimensions{}
+							}
+							return a.btnOverlayDismiss.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								if tier == TierCompact && compactSidebarOpen {
+									paint.FillShape(gtx.Ops, color.NRGBA{A: 120}, clip.Rect{Max: gtx.Constraints.Max}.Op())
+								}
+								return layout.Dimensions{Size: gtx.Constraints.Max}
+							})
+						}),
+						// Compact sidebar drawer
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							if tier != TierCompact || !compactSidebarOpen {
+								return layout.Dimensions{}
+							}
+							return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								wPx := gtx.Dp(252)
+								if wPx > gtx.Constraints.Max.X-gtx.Dp(24) {
+									wPx = gtx.Constraints.Max.X - gtx.Dp(24)
+								}
+								gtx.Constraints.Min.X = wPx
+								gtx.Constraints.Max.X = wPx
+								return a.layoutSidebar(gtx, true)
+							})
+						}),
+						// Floating Sort Dropdown menu
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							if !sortDropdownOpen {
+								return layout.Dimensions{}
+							}
+							return a.layoutSortDropdownOverlay(gtx, tier, sortOpt)
+						}),
+						// Floating Card Size Slider Popover
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							if !cardSizePopoverOpen {
+								return layout.Dimensions{}
+							}
+							return a.layoutCardSizePopover(gtx, cardSize)
+						}),
+						// Floating Right-Aligned DetailDrawer
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							if !detailOpen {
+								return layout.Dimensions{}
+							}
+							return a.layoutFloatingDetailDrawer(gtx, w, *selGame, cols, selMemberCols)
+						}),
+					)
+				}))
+
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			})
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 			if !showDev {
@@ -1090,6 +1444,96 @@ func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
 				return layout.Dimensions{}
 			}
 			return a.layoutActiveModal(gtx, w, activeModal)
+		}),
+	)
+}
+
+func (a *App) layoutGlobalHeader(gtx layout.Context, tier LayoutTier, winW float64, selGame *domain.UnifiedGame, refreshing bool, ver string) layout.Dimensions {
+	if ver == "" {
+		ver = "dev"
+	}
+	var leftItems []layout.FlexChild
+	if tier == TierCompact {
+		leftItems = append(leftItems,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.avaloniaIconBtn(gtx, &a.btnSidebarToggle, IconMenu, color.NRGBA{}, a.pal.Text, unit.Dp(36))
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+		)
+	}
+	leftItems = append(leftItems,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			lbl := material.H6(a.theme, "OpenGameHUB")
+			lbl.Color = a.pal.Text
+			lbl.Font.Weight = font.Bold
+			lbl.TextSize = ScaledSp(18, a.fontScale)
+			lbl.MaxLines = 1
+			return lbl.Layout(gtx)
+		}),
+	)
+	if winW >= 760 {
+		leftItems = append(leftItems,
+			layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Caption(a.theme, ver)
+				lbl.Color = a.pal.Muted
+				lbl.TextSize = ScaledSp(12, a.fontScale)
+				lbl.MaxLines = 1
+				return layout.Inset{Top: unit.Dp(3)}.Layout(gtx, lbl.Layout)
+			}),
+		)
+	}
+
+	favIcon := IconHeartOutline
+	favCol := a.pal.Muted
+	if selGame != nil {
+		favCol = a.pal.Text
+		if selGame.IsFavorite {
+			favIcon = IconHeart
+			favCol = a.pal.Favorite
+		}
+	}
+
+	refreshLabel := i18n.T("RefreshLibrary")
+	if refreshing {
+		refreshLabel = i18n.T("ScanningLaunchers")
+	}
+
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, leftItems...)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			maxSearchW := gtx.Dp(560)
+			if gtx.Constraints.Max.X > maxSearchW {
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = maxSearchW
+					gtx.Constraints.Max.X = maxSearchW
+					return a.layoutSearchBox(gtx)
+				})
+			}
+			return a.layoutSearchBox(gtx)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.avaloniaIconBtn(gtx, &a.btnConsoleMode, IconConsole, color.NRGBA{}, a.pal.Text, unit.Dp(36))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.avaloniaIconBtn(gtx, &a.btnHeaderFav, favIcon, color.NRGBA{}, favCol, unit.Dp(36))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.avaloniaIconBtn(gtx, &a.btnSettings, IconSettings, color.NRGBA{}, a.pal.Text, unit.Dp(36))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.avaloniaPrimaryBtn(gtx, &a.btnRefresh, refreshLabel)
+				}),
+			)
 		}),
 	)
 }
@@ -1119,130 +1563,65 @@ func (a *App) layoutDevMetricsOverlay(gtx layout.Context, mem winapi.MemorySnaps
 	})
 }
 
-func (a *App) layoutSidebar(gtx layout.Context) layout.Dimensions {
-	paint.FillShape(gtx.Ops, a.pal.Sidebar, clip.Rect{Max: gtx.Constraints.Max}.Op())
+func (a *App) layoutSidebar(gtx layout.Context, floating bool) layout.Dimensions {
+	if floating {
+		r := gtx.Dp(RadiusPanel)
+		rr := clip.RRect{Rect: image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Constraints.Max.Y), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
+		paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+	}
 
 	a.mu.Lock()
 	viewKind := a.viewKind
 	selColID := a.selectedColID
 	selPlat := a.selectedPlat
-	refreshing := a.refreshing
 	totalAll := len(a.allGames)
+	favCnt := a.favCount
+	instCnt := a.installedCount
 	sortOpt := a.sortOpt
 	cols := append([]domain.UserCollection(nil), a.collections...)
 	platCounts := make(map[domain.Platform]int, len(a.platformCount))
 	for k, v := range a.platformCount {
 		platCounts[k] = v
 	}
-	ver := a.appVersion
+	colCounts := make(map[string]int, len(a.colCounts))
+	for k, v := range a.colCounts {
+		colCounts[k] = v
+	}
 	a.mu.Unlock()
 
-	if ver == "" {
-		ver = "dev"
+	inset := layout.Inset{}
+	if floating {
+		inset = layout.UniformInset(unit.Dp(12))
 	}
 
-	return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	return inset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			// Section 1: Sort label + ComboBox trigger
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.H6(a.theme, "OpenGameHUB")
-				lbl.Font.Weight = font.Bold
-				lbl.Color = a.pal.Text
-				lbl.TextSize = ScaledSp(17, a.fontScale)
-				return lbl.Layout(gtx)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				lbl := material.Caption(a.theme, fmt.Sprintf("%s · %d", ver, totalAll))
+				lbl := material.Caption(a.theme, i18n.T("Sort"))
 				lbl.Color = a.pal.Muted
+				lbl.Font.Weight = font.SemiBold
 				lbl.TextSize = ScaledSp(11, a.fontScale)
-				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
+				return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnSort, i18n.T("Sort")+": "+sortLabel(sortOpt))
-					btn.Background = a.pal.Surface
-					btn.Color = a.pal.Text
-					btn.TextSize = ScaledSp(12, a.fontScale)
-					btn.Inset = layout.UniformInset(unit.Dp(7))
-					return btn.Layout(gtx)
+				return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return a.avaloniaDropdownTrigger(gtx, &a.btnSort, sortLabel(sortOpt))
 				})
 			}),
+			// Scrollable Platforms + Collections rails
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return material.List(a.theme, &a.sidebarList).Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
 					var items []layout.FlexChild
-					items = append(items,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.sidebarButton(gtx, &a.btnAll, i18n.T("AllGames"), viewKind == domain.ViewAllGames)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.sidebarButton(gtx, &a.btnFav, i18n.T("Favorites"), viewKind == domain.ViewFavorites)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.sidebarButton(gtx, &a.btnInst, i18n.T("Installed"), viewKind == domain.ViewInstalled)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-										lbl := material.Caption(a.theme, strings.ToUpper(i18n.T("Collections")))
-										lbl.Color = a.pal.Muted
-										lbl.TextSize = ScaledSp(10, a.fontScale)
-										return lbl.Layout(gtx)
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										btn := material.Button(a.theme, &a.btnNewCol, "+")
-										btn.Background = a.pal.Surface
-										btn.Color = a.pal.Text
-										btn.TextSize = ScaledSp(11, a.fontScale)
-										btn.Inset = layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2), Left: unit.Dp(7), Right: unit.Dp(7)}
-										return btn.Layout(gtx)
-									}),
-								)
-							})
-						}),
-					)
 
-					for i, col := range cols {
-						if i >= len(a.colBtns) {
-							break
-						}
-						idx := i
-						c := col
-						active := viewKind == domain.ViewUserCollection && selColID == c.Id
-						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.sidebarButton(gtx, &a.colBtns[idx], c.Name, active)
-						}))
-					}
-					if viewKind == domain.ViewUserCollection && selColID != "" {
-						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-										btn := material.Button(a.theme, &a.btnRenameCol, i18n.T("Rename"))
-										btn.Background = a.pal.SurfaceAlt
-										btn.Color = a.pal.Text
-										btn.TextSize = ScaledSp(11, a.fontScale)
-										btn.Inset = layout.UniformInset(unit.Dp(4))
-										return btn.Layout(gtx)
-									}),
-									layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
-									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-										btn := material.Button(a.theme, &a.btnDelCol, i18n.T("Delete"))
-										btn.Background = a.pal.Danger
-										btn.Color = DarkPalette.Text
-										btn.TextSize = ScaledSp(11, a.fontScale)
-										btn.Inset = layout.UniformInset(unit.Dp(4))
-										return btn.Layout(gtx)
-									}),
-								)
-							})
-						}))
-					}
-
+					// Section 2: Platforms (exact Avalonia order)
 					items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.theme, strings.ToUpper(i18n.T("Platforms")))
+						lbl := material.Caption(a.theme, i18n.T("Platforms"))
 						lbl.Color = a.pal.Muted
-						lbl.TextSize = ScaledSp(10, a.fontScale)
-						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+						lbl.Font.Weight = font.SemiBold
+						lbl.TextSize = ScaledSp(11, a.fontScale)
+						return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
 					}))
 
 					platOrder := []domain.Platform{
@@ -1264,7 +1643,7 @@ func (a *App) layoutSidebar(gtx layout.Context) layout.Dimensions {
 						var label string
 						active := false
 						if idx == 0 {
-							label = fmt.Sprintf("%s (%d)", i18n.T("AllPlatforms"), totalAll)
+							label = i18n.T("AllPlatforms")
 							active = selPlat == nil
 						} else {
 							cnt := platCounts[plat]
@@ -1275,50 +1654,173 @@ func (a *App) layoutSidebar(gtx layout.Context) layout.Dimensions {
 							active = selPlat != nil && *selPlat == plat
 						}
 						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.sidebarButton(gtx, &a.platBtns[idx], label, active)
+							return a.avaloniaRailItem(gtx, &a.platBtns[idx], label, active)
+						}))
+					}
+
+					// Section 3: Collections header + "+" button
+					items = append(items,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(14), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Caption(a.theme, i18n.T("Collections"))
+										lbl.Color = a.pal.Muted
+										lbl.Font.Weight = font.SemiBold
+										lbl.TextSize = ScaledSp(11, a.fontScale)
+										return lbl.Layout(gtx)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.avaloniaStyledBtn(gtx, &a.btnNewCol, "+", color.NRGBA{}, a.pal.Border, a.pal.Text, font.SemiBold, layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2), Left: unit.Dp(9), Right: unit.Dp(9)}, unit.Dp(RadiusButton), false)
+									}),
+								)
+							})
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaRailItem(gtx, &a.btnAll, i18n.T("AllGames", totalAll), viewKind == domain.ViewAllGames)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaRailItem(gtx, &a.btnFav, i18n.T("FavoritesCount", favCnt), viewKind == domain.ViewFavorites)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaRailItem(gtx, &a.btnInst, i18n.T("InstalledCount", instCnt), viewKind == domain.ViewInstalled)
+						}),
+					)
+
+					for i, col := range cols {
+						if i >= len(a.colBtns) {
+							break
+						}
+						idx := i
+						c := col
+						active := viewKind == domain.ViewUserCollection && selColID == c.Id
+						label := i18n.T("CollectionWithCount", c.Name, colCounts[c.Id])
+						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaRailItem(gtx, &a.colBtns[idx], label, active)
+						}))
+					}
+
+					if viewKind == domain.ViewUserCollection && selColID != "" {
+						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return a.avaloniaGhostBtn(gtx, &a.btnRenameCol, i18n.T("RenameCollection"))
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return a.avaloniaStyledBtn(gtx, &a.btnDelCol, i18n.T("DeleteCollection"), color.NRGBA{}, a.pal.Danger, a.pal.Danger, font.Medium, layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}, unit.Dp(RadiusButton), false)
+									}),
+								)
+							})
 						}))
 					}
 
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, items...)
 				})
 			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				refreshLabel := i18n.T("RefreshLibrary")
-				if refreshing {
-					refreshLabel = i18n.T("ScanningLibrary")
-				}
-				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnRefresh, refreshLabel)
-					btn.Background = a.pal.Accent
-					btn.Color = DarkPalette.Text
-					btn.TextSize = ScaledSp(12, a.fontScale)
-					return btn.Layout(gtx)
-				})
-			}),
 		)
 	})
 }
 
-func (a *App) sidebarButton(gtx layout.Context, clickable *widget.Clickable, label string, active bool) layout.Dimensions {
-	bg := a.pal.Sidebar
-	fg := a.pal.Muted
-	if active {
-		bg = a.pal.Surface
-		fg = a.pal.Text
+func (a *App) layoutSortDropdownOverlay(gtx layout.Context, tier LayoutTier, current domain.SortOption) layout.Dimensions {
+	menuW := gtx.Dp(228)
+	if tier == TierMedium {
+		menuW = gtx.Dp(196)
+	} else if tier == TierCompact {
+		menuW = gtx.Dp(228)
 	}
-	return layout.Inset{Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		btn := material.Button(a.theme, clickable, label)
-		btn.Background = bg
-		btn.Color = fg
-		btn.TextSize = ScaledSp(12, a.fontScale)
-		btn.Inset = layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5), Left: unit.Dp(9), Right: unit.Dp(9)}
-		return btn.Layout(gtx)
+	return layout.NW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(60)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.X = menuW
+			gtx.Constraints.Max.X = menuW
+
+			macro := op.Record(gtx.Ops)
+			dims := layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				var rows []layout.FlexChild
+				for i := 0; i < len(a.sortOptionBtns); i++ {
+					opt := domain.SortOption(i)
+					idx := i
+					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaRailItem(gtx, &a.sortOptionBtns[idx], sortLabel(opt), current == opt)
+					}))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			})
+			call := macro.Stop()
+
+			r := gtx.Dp(RadiusPanel)
+			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+			paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+			call.Add(gtx.Ops)
+			return dims
+		})
 	})
 }
 
-func (a *App) layoutMain(gtx layout.Context, w *app.Window) layout.Dimensions {
+func (a *App) layoutCardSizePopover(gtx layout.Context, cardSize float64) layout.Dimensions {
+	popW := gtx.Dp(236)
+	return layout.NE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(44), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.X = popW
+			gtx.Constraints.Max.X = popW
+
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Caption(a.theme, i18n.T("GridCardSize"))
+									lbl.Color = a.pal.Text
+									lbl.Font.Weight = font.SemiBold
+									lbl.TextSize = ScaledSp(12, a.fontScale)
+									return lbl.Layout(gtx)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Caption(a.theme, fmt.Sprintf("%.0f px", cardSize))
+									lbl.Color = a.pal.Muted
+									lbl.TextSize = ScaledSp(11, a.fontScale)
+									return lbl.Layout(gtx)
+								}),
+							)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return a.avaloniaStyledBtn(gtx, &a.btnCardSmaller, "-", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, font.Bold, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}, unit.Dp(RadiusButton), false)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								sl := material.Slider(a.theme, &a.cardSizeSlider)
+								sl.Color = a.pal.Accent
+								return sl.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return a.avaloniaStyledBtn(gtx, &a.btnCardLarger, "+", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, font.Bold, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}, unit.Dp(RadiusButton), false)
+							}),
+						)
+					}),
+				)
+			})
+			call := macro.Stop()
+
+			r := gtx.Dp(RadiusPanel)
+			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+			paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+			call.Add(gtx.Ops)
+			return dims
+		})
+	})
+}
+
+func (a *App) layoutMain(gtx layout.Context, w *app.Window, tier LayoutTier) layout.Dimensions {
 	a.mu.Lock()
-	pageGames := append([]domain.UnifiedGame(nil), a.currentPageGamesLocked()...)
 	page := a.page
 	totalPages := a.totalPagesLocked()
 	filteredCount := len(a.filtered)
@@ -1326,220 +1828,212 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window) layout.Dimensions {
 	viewMode := a.viewMode
 	cardSize := a.cardSize
 	selID := a.selectedGameID
-	cols := append([]domain.UserCollection(nil), a.collections...)
-	var selGame *domain.UnifiedGame
-	var selMemberCols map[string]struct{}
-	if g := a.selectedGameLocked(); g != nil {
-		gc := *g
-		selGame = &gc
-		selMemberCols = make(map[string]struct{})
-		for cid := range a.memberships[gc.Id] {
-			selMemberCols[cid] = struct{}{}
-		}
-	}
-	updateBanner := a.updateBannerOpen && a.pendingUpdate != nil
-	var pendingTag string
-	if a.pendingUpdate != nil {
-		pendingTag = a.pendingUpdate.TagName
-	}
+	pageGamesCount := len(a.currentPageGamesLocked())
 	a.mu.Unlock()
 
-	return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(14)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				var rows []layout.FlexChild
-
-				// Update banner (if newer GitHub release found)
-				if updateBanner {
-					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutUpdateBanner(gtx, pendingTag)
-					}))
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		// Secondary Toolbar (StatusText left; Resize + Add Custom + Grid/List right)
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				var rightControls []layout.FlexChild
+				if viewMode == domain.ViewModeGrid {
+					rightControls = append(rightControls,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.avaloniaIconBtn(gtx, &a.btnCardSizeToggle, IconResize, color.NRGBA{}, a.pal.Text, unit.Dp(36))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					)
 				}
-
-				// Top search + Settings + Add Custom + View Mode
-				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								return a.layoutSearchBox(gtx)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnAddCustom, "+ "+i18n.T("AddCustomGameShort"))
-								btn.Background = a.pal.Surface
-								btn.Color = a.pal.Text
-								btn.TextSize = ScaledSp(12, a.fontScale)
-								return btn.Layout(gtx)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnGridView, i18n.T("ViewGrid"))
-								if viewMode == domain.ViewModeGrid {
-									btn.Background = a.pal.Accent
-									btn.Color = DarkPalette.Text
-								} else {
-									btn.Background = a.pal.Surface
-									btn.Color = a.pal.Muted
-								}
-								btn.TextSize = ScaledSp(12, a.fontScale)
-								return btn.Layout(gtx)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnListView, i18n.T("ViewList"))
-								if viewMode == domain.ViewModeList {
-									btn.Background = a.pal.Accent
-									btn.Color = DarkPalette.Text
-								} else {
-									btn.Background = a.pal.Surface
-									btn.Color = a.pal.Muted
-								}
-								btn.TextSize = ScaledSp(12, a.fontScale)
-								return btn.Layout(gtx)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnConsoleMode, i18n.T("ConsoleMode"))
-								btn.Background = a.pal.Surface
-								btn.Color = a.pal.Text
-								btn.TextSize = ScaledSp(12, a.fontScale)
-								return btn.Layout(gtx)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnSettings, i18n.T("SettingsTitle"))
-								btn.Background = a.pal.Surface
-								btn.Color = a.pal.Text
-								btn.TextSize = ScaledSp(12, a.fontScale)
-								return btn.Layout(gtx)
-							}),
-						)
-					})
-				}))
-
-				// Status + Card Size + Pagination bar
-				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Caption(a.theme, statusMsg)
-								lbl.Color = a.pal.Muted
-								lbl.TextSize = ScaledSp(12, a.fontScale)
-								return lbl.Layout(gtx)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								if viewMode != domain.ViewModeGrid {
-									return layout.Dimensions{}
-								}
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										btn := material.Button(a.theme, &a.btnCardSmaller, "-")
-										btn.Background = a.pal.Surface
-										btn.Color = a.pal.Text
-										btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}
-										return btn.Layout(gtx)
-									}),
-									layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										btn := material.Button(a.theme, &a.btnCardLarger, "+")
-										btn.Background = a.pal.Surface
-										btn.Color = a.pal.Text
-										btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}
-										return btn.Layout(gtx)
-									}),
-									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-								)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnPrevPage, "<")
-								btn.Background = a.pal.Surface
-								btn.Color = a.pal.Text
-								btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}
-								return btn.Layout(gtx)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Caption(a.theme, fmt.Sprintf(" %d / %d (%d) ", page+1, totalPages, filteredCount))
-								lbl.Color = a.pal.Muted
-								lbl.TextSize = ScaledSp(12, a.fontScale)
-								return lbl.Layout(gtx)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								btn := material.Button(a.theme, &a.btnNextPage, ">")
-								btn.Background = a.pal.Surface
-								btn.Color = a.pal.Text
-								btn.Inset = layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(10), Right: unit.Dp(10)}
-								return btn.Layout(gtx)
-							}),
-						)
-					})
-				}))
-
-				// Grid or List body
-				rows = append(rows, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					if viewMode == domain.ViewModeList {
-						return a.layoutListView(gtx, w, pageGames, selID)
-					}
-					return a.layoutGrid(gtx, w, pageGames, selID, cardSize)
-				}))
-
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+				rightControls = append(rightControls,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaGhostBtn(gtx, &a.btnAddCustom, "+ "+i18n.T("AddCustomGameShort"))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if viewMode == domain.ViewModeGrid {
+							return a.avaloniaPrimaryBtn(gtx, &a.btnGridView, i18n.T("ViewGrid"))
+						}
+						return a.avaloniaGhostBtn(gtx, &a.btnGridView, i18n.T("ViewGrid"))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if viewMode == domain.ViewModeList {
+							return a.avaloniaPrimaryBtn(gtx, &a.btnListView, i18n.T("ViewList"))
+						}
+						return a.avaloniaGhostBtn(gtx, &a.btnListView, i18n.T("ViewList"))
+					}),
+				)
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.theme, statusMsg)
+						lbl.Color = a.pal.Muted
+						lbl.TextSize = ScaledSp(12, a.fontScale)
+						lbl.MaxLines = 1
+						return lbl.Layout(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, rightControls...)
+					}),
+				)
 			})
 		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			if selGame == nil {
-				return layout.Dimensions{}
+		// Dynamic Viewport (measures available size and computes Avalonia GridMetrics / ListPageSize)
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			pxPerDp := float64(gtx.Metric.PxPerDp)
+			if pxPerDp <= 0 {
+				pxPerDp = 1
 			}
-			return a.layoutDetailDrawer(gtx, w, *selGame, cols, selMemberCols)
+			vpW := float64(gtx.Constraints.Max.X) / pxPerDp
+			vpH := float64(gtx.Constraints.Max.Y) / pxPerDp
+
+			a.mu.Lock()
+			a.updateViewportMetricsLocked(vpW, vpH)
+			renderGames := append([]domain.UnifiedGame(nil), a.currentRenderGamesLocked()...)
+			metrics := a.gridMetrics
+			a.mu.Unlock()
+
+			if viewMode == domain.ViewModeList {
+				return a.layoutListView(gtx, w, renderGames, selID)
+			}
+			_ = metrics
+			return a.layoutGrid(gtx, w, renderGames, selID, cardSize)
+		}),
+		// Bottom Pagination Bar (Avalonia MainWindow Row 2: Previous | Page X of Y | Next)
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				summary := i18n.T("ShowingGamesCount")
+				if filteredCount > 0 {
+					summary = i18n.T("ShowingGamesPage", page+1, totalPages, pageGamesCount, filteredCount)
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if page <= 0 {
+							return a.avaloniaStyledBtn(gtx, &a.btnPrevPage, i18n.T("PreviousPage"), color.NRGBA{}, a.pal.Border, a.pal.Muted, font.Medium, layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}, unit.Dp(RadiusButton), false)
+						}
+						return a.avaloniaGhostBtn(gtx, &a.btnPrevPage, i18n.T("PreviousPage"))
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Caption(a.theme, summary)
+							lbl.Color = a.pal.Muted
+							lbl.TextSize = ScaledSp(12, a.fontScale)
+							lbl.MaxLines = 1
+							return lbl.Layout(gtx)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if page+1 >= totalPages {
+							return a.avaloniaStyledBtn(gtx, &a.btnNextPage, i18n.T("NextPage"), color.NRGBA{}, a.pal.Border, a.pal.Muted, font.Medium, layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}, unit.Dp(RadiusButton), false)
+						}
+						return a.avaloniaGhostBtn(gtx, &a.btnNextPage, i18n.T("NextPage"))
+					}),
+				)
+			})
 		}),
 	)
 }
 
-func (a *App) layoutUpdateBanner(gtx layout.Context, tag string) layout.Dimensions {
+func (a *App) layoutUpdateBanner(gtx layout.Context, tag string, installing bool) layout.Dimensions {
 	return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		macro := op.Record(gtx.Ops)
-		dims := layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Body2(a.theme, fmt.Sprintf("Update available: %s", tag))
-					lbl.Color = DarkPalette.Text
-					return lbl.Layout(gtx)
-				}),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnUpdateNow, i18n.T("AppUpdateInstallNow"))
-					btn.Background = a.pal.Success
-					btn.Color = DarkPalette.Text
-					btn.TextSize = ScaledSp(12, a.fontScale)
-					return btn.Layout(gtx)
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					btn := material.Button(a.theme, &a.btnUpdateLater, i18n.T("AppUpdateDismissLater"))
-					btn.Background = a.pal.SurfaceAlt
-					btn.Color = a.pal.Text
-					btn.TextSize = ScaledSp(12, a.fontScale)
-					return btn.Layout(gtx)
-				}),
-			)
+		dims := layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			var rows []layout.FlexChild
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body2(a.theme, i18n.T("AppUpdateBannerMessage", tag))
+						lbl.Color = a.pal.Text
+						lbl.Font.Weight = font.Medium
+						lbl.TextSize = ScaledSp(13, a.fontScale)
+						return lbl.Layout(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaPrimaryBtn(gtx, &a.btnUpdateNow, i18n.T("AppUpdateInstallNow"))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaGhostBtn(gtx, &a.btnUpdateLater, i18n.T("AppUpdateDismissLater"))
+					}),
+				)
+			}))
+			if installing {
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaProgressBar(gtx, unit.Dp(3), -1)
+					})
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 		})
 		call := macro.Stop()
-		paint.FillShape(gtx.Ops, a.pal.Accent, clip.RRect{
-			Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 6, SW: 6, NW: 6, NE: 6,
-		}.Op(gtx.Ops))
+		r := gtx.Dp(RadiusPanel)
+		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, a.pal.BgBanner, rr.Op(gtx.Ops))
+		paint.FillShape(gtx.Ops, a.pal.BorderBanner, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
 		call.Add(gtx.Ops)
 		return dims
 	})
 }
 
 func (a *App) layoutSearchBox(gtx layout.Context) layout.Dimensions {
-	return widget.Border{Color: a.pal.Border, Width: unit.Dp(1), CornerRadius: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			ed := material.Editor(a.theme, &a.searchEditor, i18n.T("SearchPlaceholder"))
-			ed.Color = a.pal.Text
-			ed.HintColor = a.pal.Muted
-			ed.TextSize = ScaledSp(13, a.fontScale)
-			return ed.Layout(gtx)
-		})
+	focused := gtx.Focused(&a.searchEditor)
+	borderCol := a.pal.Border
+	if focused {
+		borderCol = a.pal.Accent
+	}
+	hasText := a.searchEditor.Text() != ""
+
+	macro := op.Record(gtx.Ops)
+	dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		var items []layout.FlexChild
+		items = append(items,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return DrawIcon(gtx, IconSearch, unit.Dp(15), a.pal.Muted)
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				ed := material.Editor(a.theme, &a.searchEditor, i18n.T("SearchPlaceholder"))
+				ed.Color = a.pal.Text
+				ed.HintColor = a.pal.Muted
+				ed.TextSize = ScaledSp(13, a.fontScale)
+				return ed.Layout(gtx)
+			}),
+		)
+		if hasText {
+			items = append(items,
+				layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.avaloniaIconBtn(gtx, &a.btnSearchClear, IconClose, color.NRGBA{}, a.pal.Muted, unit.Dp(24))
+				}),
+			)
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, items...)
 	})
+	call := macro.Stop()
+
+	origH := dims.Size.Y
+	minH := gtx.Dp(40)
+	if dims.Size.Y < minH {
+		dims.Size.Y = minH
+	}
+	if gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
+		dims.Size.X = gtx.Constraints.Max.X
+	}
+
+	r := gtx.Dp(RadiusInput)
+	rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+	paint.FillShape(gtx.Ops, a.pal.SurfaceAlt, rr.Op(gtx.Ops))
+	paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+	if offY := (dims.Size.Y - origH) / 2; offY > 0 {
+		st := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		st.Pop()
+	} else {
+		call.Add(gtx.Ops)
+	}
+	return dims
 }
 
 func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.UnifiedGame, selectedID string, cardSize float64) layout.Dimensions {
@@ -1775,17 +2269,17 @@ func (a *App) installUpdateAsync(w *app.Window, rel updates.ReleaseInfo) {
 func sortLabel(opt domain.SortOption) string {
 	switch opt {
 	case domain.SortLastPlayedDesc:
-		return i18n.T("SortLastPlayed")
+		return i18n.T("SortLastPlayedDesc")
 	case domain.SortTitleDesc:
-		return "Z-A"
+		return i18n.T("SortTitleDesc")
 	case domain.SortPlatform:
 		return i18n.T("SortPlatform")
 	case domain.SortInstalledFirst:
-		return i18n.T("SortInstalled")
+		return i18n.T("SortInstalledFirst")
 	case domain.SortPlaytimeDesc:
-		return i18n.T("SortPlaytime")
+		return i18n.T("SortPlaytimeDesc")
 	default:
-		return "A-Z"
+		return i18n.T("SortTitleAsc")
 	}
 }
 
