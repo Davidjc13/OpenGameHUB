@@ -14,19 +14,16 @@ import (
 
 func TestAvaloniaSliderSnapAndClamp(t *testing.T) {
 	s := NewAvaloniaSlider(MinCardSize, MaxCardSize, 4, 224, []float64{168, 224, 288})
-	s.trackStart = 10
-	s.trackWidth = 200
 
-	if got := s.valueForX(-50); got != MinCardSize {
+	if got := s.valueFromFraction(-0.5); got != MinCardSize {
 		t.Fatalf("left clamp = %v, want %v", got, MinCardSize)
 	}
-	if got := s.valueForX(500); got != MaxCardSize {
+	if got := s.valueFromFraction(1.5); got != MaxCardSize {
 		t.Fatalf("right clamp = %v, want %v", got, MaxCardSize)
 	}
-	if got := s.valueForX(110); got != 240 {
+	if got := s.valueFromFraction(0.5); got != 240 {
 		t.Fatalf("midpoint = %v, want 240", got)
 	}
-	// Verify snapping to step=4
 	s.SetValue(225.7)
 	if s.Value != 224 {
 		t.Fatalf("snap 225.7 = %v, want 224", s.Value)
@@ -42,7 +39,9 @@ func TestAvaloniaSliderPressDragReleaseSignals(t *testing.T) {
 	var r input.Router
 	var ops op.Ops
 
-	frame := func(evs ...pointer.Event) (bool, bool) {
+	changes := 0
+	commits := 0
+	frame := func(evs ...pointer.Event) {
 		ops.Reset()
 		gtx := layout.Context{
 			Ops:         &ops,
@@ -50,56 +49,125 @@ func TestAvaloniaSliderPressDragReleaseSignals(t *testing.T) {
 			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
 			Constraints: layout.Constraints{Max: image.Pt(260, 40)},
 		}
-		changed, committed := s.Update(gtx)
-		s.Layout(gtx, DarkPalette)
+		s.Layout(gtx, DarkPalette,
+			func(float64) { changes++ },
+			func(float64) { commits++ },
+		)
 		r.Frame(gtx.Ops)
 		for _, ev := range evs {
 			r.Queue(ev)
 		}
-		return changed, committed
 	}
 
-	// Frame 0: register hit area & queue press near the right side
+	// Frame 0: register hit area & queue Press near right end (x=220 of 260)
 	frame(pointer.Event{
 		Kind:      pointer.Press,
 		Source:    pointer.Mouse,
 		Buttons:   pointer.ButtonPrimary,
 		PointerID: 1,
-		Position:  f32.Pt(230, 16),
+		Position:  f32.Pt(220, 16),
 	})
 
-	// Frame 1: Press updates value live (changed=true, committed=false) & queue Move (Router synthesizes Drag)
-	changed, committed := frame(pointer.Event{
+	// Frame 1: Press moves value right (no commit yet), queue Drag left & vertically outside
+	frame(pointer.Event{
 		Kind:      pointer.Move,
 		Source:    pointer.Mouse,
 		Buttons:   pointer.ButtonPrimary,
 		PointerID: 1,
-		Position:  f32.Pt(40, 80), // intentionally outside vertically while dragging!
+		Position:  f32.Pt(60, 90),
 	})
-	if !changed || committed || !s.Dragging() {
-		t.Fatalf("after press: changed=%v committed=%v dragging=%v val=%v", changed, committed, s.Dragging(), s.Value)
-	}
-	if s.Value <= DefCardSize {
-		t.Fatalf("expected value to jump right on click-to-seek, got %v", s.Value)
+	if changes == 0 || commits != 0 || !s.Dragging() || s.Value <= DefCardSize {
+		t.Fatalf("after press: changes=%d commits=%d dragging=%v val=%v", changes, commits, s.Dragging(), s.Value)
 	}
 
-	// Frame 2: Drag continues tracking even vertically outside (changed=true, committed=false) & queue Release
-	changed, committed = frame(pointer.Event{
+	// Frame 2: Drag updates value left while still grabbed, queue Release
+	prevChanges := changes
+	frame(pointer.Event{
 		Kind:      pointer.Release,
 		Source:    pointer.Mouse,
 		PointerID: 1,
-		Position:  f32.Pt(40, 80),
+		Position:  f32.Pt(60, 90),
 	})
-	if !changed || committed || !s.Dragging() {
-		t.Fatalf("after drag: changed=%v committed=%v dragging=%v val=%v", changed, committed, s.Dragging(), s.Value)
-	}
-	if s.Value >= DefCardSize {
-		t.Fatalf("expected value to move left during drag, got %v", s.Value)
+	if changes <= prevChanges || commits != 0 || !s.Dragging() || s.Value >= DefCardSize {
+		t.Fatalf("after drag: changes=%d commits=%d dragging=%v val=%v", changes, commits, s.Dragging(), s.Value)
 	}
 
-	// Frame 3: Release commits once (committed=true, dragging=false)
-	_, committed = frame()
-	if !committed || s.Dragging() {
-		t.Fatalf("after release: committed=%v dragging=%v", committed, s.Dragging())
+	// Frame 3: Release commits ONCE
+	frame()
+	if commits != 1 || s.Dragging() {
+		t.Fatalf("after release: commits=%d dragging=%v val=%v", commits, s.Dragging(), s.Value)
+	}
+}
+
+func TestCardSizePopoverSliderCoordinateMapping(t *testing.T) {
+	for _, scale := range []float32{1.0, 1.25, 1.5} {
+		a := NewApp(nil)
+		a.cardSize = 224
+		a.cardSizeSlider.SetValue(224)
+
+		var r input.Router
+		var ops op.Ops
+
+		step := func(evs ...pointer.Event) {
+			ops.Reset()
+			gtx := layout.Context{
+				Ops:         &ops,
+				Source:      r.Source(),
+				Metric:      unit.Metric{PxPerDp: scale, PxPerSp: scale},
+				Constraints: layout.Exact(image.Pt(int(1280*scale), int(720*scale))),
+			}
+			a.handleEvents(gtx, nil)
+			a.layoutRoot(gtx, nil)
+			r.Frame(gtx.Ops)
+			for _, ev := range evs {
+				r.Queue(ev)
+			}
+		}
+
+		// Frame 0: popover closed
+		step()
+
+		// Frame 1: popover opens during handleEvents (just like clicking IconResize)
+		ops.Reset()
+		gtxOpen := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Metric:      unit.Metric{PxPerDp: scale, PxPerSp: scale},
+			Constraints: layout.Exact(image.Pt(int(1280*scale), int(720*scale))),
+		}
+		a.handleEvents(gtxOpen, nil)
+		a.mu.Lock()
+		a.cardSizePopoverOpen = true
+		a.cardSizeSlider.SetValue(a.cardSize)
+		a.mu.Unlock()
+		a.layoutRoot(gtxOpen, nil)
+		r.Frame(gtxOpen.Ops)
+
+		// Immediately press near right end of slider (x=1030*scale, y=152*scale)
+		xRight := float32(1030) * scale
+		xMid := float32(950) * scale
+		y := float32(152) * scale
+
+		r.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, PointerID: 0, Position: f32.Pt(xRight, y)})
+		step()
+		if a.cardSize <= 250 || !a.cardSizeSlider.Dragging() || !a.cardSizePopoverOpen {
+			t.Fatalf("scale=%.2f after Press at right end: cardSize=%v dragging=%v open=%v (must NOT jump to 160!)",
+				scale, a.cardSize, a.cardSizeSlider.Dragging(), a.cardSizePopoverOpen)
+		}
+
+		// Drag to midpoint (and vertically outside)
+		r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, PointerID: 0, Position: f32.Pt(xMid, y+80*scale)})
+		step()
+		if a.cardSize < 210 || a.cardSize > 265 || !a.cardSizeSlider.Dragging() || !a.cardSizePopoverOpen {
+			t.Fatalf("scale=%.2f after Drag to mid: cardSize=%v dragging=%v open=%v",
+				scale, a.cardSize, a.cardSizeSlider.Dragging(), a.cardSizePopoverOpen)
+		}
+
+		// Release
+		r.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, PointerID: 0, Position: f32.Pt(xMid, y+80*scale)})
+		step()
+		if a.cardSizeSlider.Dragging() || !a.cardSizePopoverOpen {
+			t.Fatalf("scale=%.2f after Release: dragging=%v open=%v", scale, a.cardSizeSlider.Dragging(), a.cardSizePopoverOpen)
+		}
 	}
 }

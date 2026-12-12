@@ -165,7 +165,7 @@ type App struct {
 	cardManageClicks   []widget.Clickable
 	cardSizeSlider     AvaloniaSlider
 	btnCardPreset      [3]widget.Clickable
-	popoverSurfaceTag  struct{}
+	popoverSurfaceTag  byte
 	btnSidebarToggle   widget.Clickable
 	btnSearchClear     widget.Clickable
 	btnHeaderFav       widget.Clickable
@@ -563,20 +563,6 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 		}
 	}
 
-	if a.cardSizePopoverOpen {
-		if changed, committed := a.cardSizeSlider.Update(gtx); changed || committed {
-			if changed {
-				next := ClampCardSize(a.cardSizeSlider.Value)
-				if next != a.cardSize {
-					a.cardSize = next
-				}
-			}
-			if committed {
-				a.persistDisplayPrefsLocked()
-			}
-		}
-	}
-
 	if a.btnOverlayDismiss.Clicked(gtx) && !a.cardSizeSlider.Dragging() {
 		a.sortDropdownOpen = false
 		a.cardSizePopoverOpen = false
@@ -872,7 +858,7 @@ func (a *App) setViewModeLocked(mode domain.LibraryViewMode) {
 }
 
 func (a *App) persistDisplayPrefsLocked() {
-	if a.svc.Settings == nil {
+	if a.svc == nil || a.svc.Settings == nil {
 		return
 	}
 	cur := a.svc.Settings.Current()
@@ -1498,7 +1484,7 @@ func (a *App) layoutRoot(gtx layout.Context, w *app.Window) layout.Dimensions {
 							if !cardSizePopoverOpen {
 								return layout.Dimensions{}
 							}
-							return a.layoutCardSizePopover(gtx, cardSize, gridCols, tier)
+							return a.layoutCardSizePopover(gtx, w, cardSize, gridCols, tier)
 						}),
 						// Floating Right-Aligned DetailDrawer
 						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
@@ -1848,7 +1834,7 @@ func (a *App) layoutSortDropdownOverlay(gtx layout.Context, tier LayoutTier, cur
 	})
 }
 
-func (a *App) layoutCardSizePopover(gtx layout.Context, cardSize float64, gridCols int, tier LayoutTier) layout.Dimensions {
+func (a *App) layoutCardSizePopover(gtx layout.Context, w *app.Window, cardSize float64, gridCols int, tier LayoutTier) layout.Dimensions {
 	popW := gtx.Dp(288)
 	if maxW := gtx.Constraints.Max.X - gtx.Dp(16); maxW > 0 && popW > maxW {
 		popW = maxW
@@ -1863,87 +1849,109 @@ func (a *App) layoutCardSizePopover(gtx layout.Context, cardSize float64, gridCo
 	}
 	presetLabels := [3]string{"S", "M", "L"}
 
+	onChange := func(val float64) {
+		a.mu.Lock()
+		next := ClampCardSize(val)
+		if next != a.cardSize {
+			a.cardSize = next
+		}
+		a.mu.Unlock()
+		if w != nil {
+			w.Invalidate()
+		}
+	}
+	onCommit := func(val float64) {
+		a.mu.Lock()
+		a.cardSize = ClampCardSize(val)
+		a.persistDisplayPrefsLocked()
+		a.mu.Unlock()
+	}
+
 	return layout.NE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		gtx.Constraints.Min = image.Point{}
 		return layout.Inset{Top: unit.Dp(42), Right: rightInset}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			gtx.Constraints.Min.X = popW
 			gtx.Constraints.Max.X = popW
 
-			macro := op.Record(gtx.Ops)
-			dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					// Row 1: Title + live px/columns readout pill
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Caption(a.theme, i18n.T("GridCardSize"))
-									lbl.Color = a.pal.Text
-									lbl.Font.Weight = font.SemiBold
-									lbl.TextSize = ScaledSp(12, a.fontScale)
-									lbl.MaxLines = 1
-									return lbl.Layout(gtx)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, readout)
-								}),
-							)
-						})
-					}),
-					// Row 2: Full-width AvaloniaSlider (32dp hitbox, click-to-seek, continuous drag)
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return a.cardSizeSlider.Layout(gtx, a.pal)
-						})
-					}),
-					// Row 3: Quick controls [-] [S] [M] [L] [+]
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						presetBtn := func(gtx layout.Context, idx int) layout.Dimensions {
-							active := math.Abs(cardSize-cardSizePresets[idx]) <= 4
-							bg := a.pal.SurfaceAlt
-							border := a.pal.Border
-							fg := a.pal.Text
-							weight := font.Medium
-							if active {
-								bg = a.pal.Accent
-								border = color.NRGBA{}
-								fg = a.pal.TextOnCover
-								weight = font.SemiBold
-							} else if a.btnCardPreset[idx].Hovered() {
-								bg = a.pal.CardHover
-							}
-							return a.avaloniaStyledBtn(gtx, &a.btnCardPreset[idx], presetLabels[idx], bg, border, fg, weight, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}, unit.Dp(RadiusButton), false)
-						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			return layout.Background{}.Layout(gtx,
+				// Popover rounded panel background + pointer click blocker
+				func(gtx layout.Context) layout.Dimensions {
+					sz := gtx.Constraints.Min
+					r := clampCornerRadius(gtx.Dp(RadiusPanel), sz.X, sz.Y)
+					rr := clip.RRect{Rect: image.Rect(0, 0, sz.X, sz.Y), NW: r, NE: r, SW: r, SE: r}
+					paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
+					paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+					surf := clip.Rect{Max: sz}.Push(gtx.Ops)
+					event.Op(gtx.Ops, &a.popoverSurfaceTag)
+					surf.Pop()
+					return layout.Dimensions{Size: sz}
+				},
+				// Popover foreground rows
+				func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							// Row 1: Title + live px/columns readout pill
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.avaloniaSquareTextBtn(gtx, &a.btnCardSmaller, "-", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, unit.Dp(32))
+								return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Caption(a.theme, i18n.T("GridCardSize"))
+											lbl.Color = a.pal.Text
+											lbl.Font.Weight = font.SemiBold
+											lbl.TextSize = ScaledSp(12, a.fontScale)
+											lbl.MaxLines = 1
+											return lbl.Layout(gtx)
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.avaloniaBadge(gtx, a.pal.SurfaceAlt, a.pal.Muted, readout)
+										}),
+									)
+								})
 							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return presetBtn(gtx, 0) }),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return presetBtn(gtx, 1) }),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return presetBtn(gtx, 2) }),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							// Row 2: Full-width AvaloniaSlider backed by Gio widget.Float + gesture.Drag
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.avaloniaSquareTextBtn(gtx, &a.btnCardLarger, "+", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, unit.Dp(32))
+								return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return a.cardSizeSlider.Layout(gtx, a.pal, onChange, onCommit)
+								})
+							}),
+							// Row 3: Quick controls [-] [S] [M] [L] [+]
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								presetBtn := func(gtx layout.Context, idx int) layout.Dimensions {
+									active := math.Abs(cardSize-cardSizePresets[idx]) <= 4
+									bg := a.pal.SurfaceAlt
+									border := a.pal.Border
+									fg := a.pal.Text
+									weight := font.Medium
+									if active {
+										bg = a.pal.Accent
+										border = color.NRGBA{}
+										fg = a.pal.TextOnCover
+										weight = font.SemiBold
+									} else if a.btnCardPreset[idx].Hovered() {
+										bg = a.pal.CardHover
+									}
+									return a.avaloniaStyledBtn(gtx, &a.btnCardPreset[idx], presetLabels[idx], bg, border, fg, weight, layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}, unit.Dp(RadiusButton), false)
+								}
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.avaloniaSquareTextBtn(gtx, &a.btnCardSmaller, "-", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, unit.Dp(32))
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return presetBtn(gtx, 0) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return presetBtn(gtx, 1) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return presetBtn(gtx, 2) }),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.avaloniaSquareTextBtn(gtx, &a.btnCardLarger, "+", a.pal.SurfaceAlt, a.pal.Border, a.pal.Text, unit.Dp(32))
+									}),
+								)
 							}),
 						)
-					}),
-				)
-			})
-			call := macro.Stop()
-
-			r := clampCornerRadius(gtx.Dp(RadiusPanel), dims.Size.X, dims.Size.Y)
-			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
-			paint.FillShape(gtx.Ops, a.pal.DrawerBg, rr.Op(gtx.Ops))
-			paint.FillShape(gtx.Ops, a.pal.Border, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
-			// Absorb background clicks inside the popover so dragging/clicking inside never dismisses it.
-			surf := rr.Push(gtx.Ops)
-			event.Op(gtx.Ops, &a.popoverSurfaceTag)
-			surf.Pop()
-			call.Add(gtx.Ops)
-			return dims
+					})
+				},
+			)
 		})
 	})
 }
