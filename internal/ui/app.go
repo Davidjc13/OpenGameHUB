@@ -757,7 +757,6 @@ func (a *App) handleEvents(gtx layout.Context, w *app.Window) {
 				a.lastCardClickID = g.Id
 				a.lastCardClickAt = now
 				a.selectedGameID = g.Id
-				a.detailOpen = true
 			}
 		}
 	}
@@ -1826,7 +1825,6 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window, tier LayoutTier) lay
 	filteredCount := len(a.filtered)
 	statusMsg := a.statusMsg
 	viewMode := a.viewMode
-	cardSize := a.cardSize
 	selID := a.selectedGameID
 	pageGamesCount := len(a.currentPageGamesLocked())
 	a.mu.Unlock()
@@ -1896,8 +1894,7 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window, tier LayoutTier) lay
 			if viewMode == domain.ViewModeList {
 				return a.layoutListView(gtx, w, renderGames, selID)
 			}
-			_ = metrics
-			return a.layoutGrid(gtx, w, renderGames, selID, cardSize)
+			return a.layoutGrid(gtx, w, renderGames, selID, metrics)
 		}),
 		// Bottom Pagination Bar (Avalonia MainWindow Row 2: Previous | Page X of Y | Next)
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -2034,176 +2031,6 @@ func (a *App) layoutSearchBox(gtx layout.Context) layout.Dimensions {
 		call.Add(gtx.Ops)
 	}
 	return dims
-}
-
-func (a *App) layoutGrid(gtx layout.Context, w *app.Window, games []domain.UnifiedGame, selectedID string, cardSize float64) layout.Dimensions {
-	if len(games) == 0 {
-		lbl := material.Body1(a.theme, i18n.T("NoGamesFound"))
-		lbl.Color = a.pal.Muted
-		return layout.Center.Layout(gtx, lbl.Layout)
-	}
-
-	cardW := gtx.Dp(unit.Dp(cardSize))
-	gap := gtx.Dp(12)
-	cols := ComputeGridColumns(gtx.Constraints.Max.X, cardW, gap)
-	rows := (len(games) + cols - 1) / cols
-
-	return material.List(a.theme, &a.gridList).Layout(gtx, rows, func(gtx layout.Context, row int) layout.Dimensions {
-		start := row * cols
-		children := make([]layout.FlexChild, 0, cols)
-		for c := 0; c < cols; c++ {
-			idx := start + c
-			if idx >= len(games) {
-				break
-			}
-			game := games[idx]
-			clickIdx := idx
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Right: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return a.layoutGameCard(gtx, w, game, &a.cardClicks[clickIdx], game.Id == selectedID, cardSize)
-				})
-			}))
-		}
-		return layout.Flex{Axis: layout.Horizontal}.Layout(gtx, children...)
-	})
-}
-
-func (a *App) layoutGameCard(gtx layout.Context, w *app.Window, game domain.UnifiedGame, click *widget.Clickable, selected bool, cardSize float64) layout.Dimensions {
-	cardW := gtx.Dp(unit.Dp(cardSize))
-	imgH := int(float64(cardW) * 1.32)
-	cardH := imgH + gtx.Dp(54)
-	gtx.Constraints = layout.Exact(image.Pt(cardW, cardH))
-
-	borderCol := a.pal.Border
-	if selected {
-		borderCol = a.pal.Accent
-	}
-
-	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		paint.FillShape(gtx.Ops, a.pal.Surface, clip.RRect{
-			Rect: image.Rect(0, 0, cardW, cardH), SE: 8, SW: 8, NW: 8, NE: 8,
-		}.Op(gtx.Ops))
-
-		return widget.Border{Color: borderCol, Width: unit.Dp(2), CornerRadius: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints = layout.Exact(image.Pt(cardW, imgH))
-					if imgOp, ok := a.ensureCoverLoaded(game, w, false); ok {
-						return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
-					}
-					pCol := PlatformColor(game.Platform)
-					pCol.A = 45
-					paint.FillShape(gtx.Ops, pCol, clip.Rect{Max: image.Pt(cardW, imgH)}.Op())
-					lbl := material.Caption(a.theme, game.Platform.Label())
-					lbl.Color = a.pal.Muted
-					return layout.Center.Layout(gtx, lbl.Layout)
-				}),
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Caption(a.theme, truncate(game.Title, 22))
-								lbl.Color = a.pal.Text
-								lbl.Font.Weight = font.Medium
-								lbl.TextSize = ScaledSp(12, a.fontScale)
-								lbl.MaxLines = 1
-								return lbl.Layout(gtx)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								status := "Cloud"
-								statusCol := a.pal.Muted
-								if game.IsInstalled {
-									status = i18n.T("Installed")
-									statusCol = a.pal.Success
-								}
-								if game.IsFavorite {
-									status = "* " + status
-									statusCol = a.pal.Warning
-								}
-								extra := ""
-								if len(game.AlternateListings) > 0 {
-									extra = fmt.Sprintf(" +%d", len(game.AlternateListings))
-								}
-								lbl := material.Caption(a.theme, game.Platform.Label()+extra+" · "+status)
-								lbl.Color = statusCol
-								lbl.TextSize = ScaledSp(10, a.fontScale)
-								lbl.MaxLines = 1
-								return lbl.Layout(gtx)
-							}),
-						)
-					})
-				}),
-			)
-		})
-	})
-}
-
-func (a *App) layoutListView(gtx layout.Context, w *app.Window, games []domain.UnifiedGame, selectedID string) layout.Dimensions {
-	if len(games) == 0 {
-		lbl := material.Body1(a.theme, i18n.T("NoGamesFound"))
-		lbl.Color = a.pal.Muted
-		return layout.Center.Layout(gtx, lbl.Layout)
-	}
-
-	return material.List(a.theme, &a.gridList).Layout(gtx, len(games), func(gtx layout.Context, idx int) layout.Dimensions {
-		game := games[idx]
-		selected := game.Id == selectedID
-		borderCol := a.pal.Border
-		if selected {
-			borderCol = a.pal.Accent
-		}
-		return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return a.cardClicks[idx].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				macro := op.Record(gtx.Ops)
-				dims := widget.Border{Color: borderCol, Width: unit.Dp(1), CornerRadius: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								tw, th := gtx.Dp(48), gtx.Dp(70)
-								gtx.Constraints = layout.Exact(image.Pt(tw, th))
-								if imgOp, ok := a.ensureCoverLoaded(game, w, false); ok {
-									return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
-								}
-								pCol := PlatformColor(game.Platform)
-								pCol.A = 60
-								paint.FillShape(gtx.Ops, pCol, clip.Rect{Max: image.Pt(tw, th)}.Op())
-								return layout.Dimensions{Size: image.Pt(tw, th)}
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										lbl := material.Body1(a.theme, game.Title)
-										lbl.Color = a.pal.Text
-										lbl.Font.Weight = font.Medium
-										lbl.TextSize = ScaledSp(14, a.fontScale)
-										lbl.MaxLines = 1
-										return lbl.Layout(gtx)
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										st := "Cloud"
-										if game.IsInstalled {
-											st = i18n.T("Installed")
-										}
-										lbl := material.Caption(a.theme, fmt.Sprintf("%s · %s · %.1fh", game.Platform.Label(), st, float64(game.PlaytimeMinutes)/60.0))
-										lbl.Color = a.pal.Muted
-										lbl.TextSize = ScaledSp(11, a.fontScale)
-										return lbl.Layout(gtx)
-									}),
-								)
-							}),
-						)
-					})
-				})
-				call := macro.Stop()
-				paint.FillShape(gtx.Ops, a.pal.Surface, clip.RRect{
-					Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 8, SW: 8, NW: 8, NE: 8,
-				}.Op(gtx.Ops))
-				call.Add(gtx.Ops)
-				return dims
-			})
-		})
-	})
 }
 
 func (a *App) checkUpdatesInBackground(w *app.Window, currentVersion string) {
