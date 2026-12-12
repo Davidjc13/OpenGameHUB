@@ -44,6 +44,10 @@ func XboxTokensDir() string {
 	return filepath.Join(AppDataDir(), "xbox")
 }
 
+func EpicTokensDir() string {
+	return filepath.Join(AppDataDir(), "epic")
+}
+
 // SanitizeFileName mirrors C# CoverPathHelper.SanitizeFileName (replaces Windows invalid filename chars with '_').
 func SanitizeFileName(value string) string {
 	var b strings.Builder
