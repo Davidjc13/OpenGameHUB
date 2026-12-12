@@ -43,6 +43,13 @@
     - Go Heap Alloc: **11.5 MB**
     - Goroutines: **6**
     - Private Bytes: **173.2 MB** (mostly Windows Direct3D11 GPU driver reservation)
-- **Phase 3 (Next)**: Console Mode (fullscreen gamepad UI, XInput, CoreAudio volume, Discord IPC, OSK, SMTC/Discord toast integration).
-- **Phase 4 (Remove C# entirely)**: Replace `GameFinder.Xbox` (`.GamingRoot` scanner), remaining `GameLib.NET` launchers (Ubisoft/Rockstar registry + existing native scanners), and `GameFinder.EADesktop` (Go WMI/SMBIOS hardware fingerprint + `crypto/aes`). Validate 1:1 parity via `ogh-diag -diff`, then delete `bridge/OghCSharpBridge`.
+- **Phase 3 (Completed)**: Fullscreen Console Mode in pure Go + Gio:
+  - **3A (`internal/input`)**: Pure-Go dynamic XInput loader (`xinput1_4.dll`/`1_3`/`9_1_0`, 0 CGO), foreground-only adaptive polling (**33 ms** interactive / **400 ms** idle), stick deadzone + initial/sustained repeat, and Media Guide hold/tap state machine (hold `X` 350 ms, `LT`/`RT` volume repeat, `Back`/`Start` search).
+  - **3B (`internal/media`)**: Native Windows media keys (`keybd_event`), Spotify desktop window reader + `WM_APPCOMMAND` control, pure-Go COM vtable CoreAudio master volume/mute controller (`IMMDeviceEnumerator` → `IAudioEndpointVolume`, zero float-register ABI issues), and 2-second floating volume OSD.
+  - **3C (`internal/console`)**: Console Mode region navigation state machine (`Search`, `Exit`, `Play`, `Categories`, `Games`, `Media`), dynamic category strip (`All`, `Installed`, `Favorites`, sorted platforms), and 5-row QWERTY On-Screen Keyboard (`OnScreenKeyboard`).
+  - **3D (`internal/ui/console_view.go`)**: Fullscreen 10-foot Gio UI with Hero poster panel, category strip, bounded 7-slot horizontal cover carousel, controller hints bar + hold-X charge indicator, Media Guide overlay, Volume OSD, OSK overlay, Discord Rich Presence, `F11` hotkey, top-bar Console Mode button, and `--console` CLI flag.
+  - **Measured Phase 3 benchmarks (`publish/win-x64-go/OpenGameHUB.exe`, `18.4 MB`, 530 real games, `-bench-seconds 5`)**:
+    - **Desktop Mode**: Working Set **3.3 MB**, Go Heap **11.6 MB**, Private Bytes **175.4 MB**, **7** goroutines.
+    - **Console Mode (`-console`)**: Working Set **3.2 MB**, Go Heap **10.2 MB**, Private Bytes **161.7 MB**, **8** goroutines, **6** carousel covers resident.
+- **Phase 4 (Next — Remove C# entirely)**: Replace `GameFinder.Xbox` (`.GamingRoot` scanner), remaining `GameLib.NET` launchers (Ubisoft/Rockstar registry + existing native scanners), and `GameFinder.EADesktop` (Go WMI/SMBIOS hardware fingerprint + `crypto/aes`). Validate 1:1 parity via `ogh-diag -diff`, then delete `bridge/OghCSharpBridge`.
 - **Phase 5 (Remove `legendary.exe`)**: Implement native Go Epic OAuth2 + Assets/Catalog client with DPAPI token storage and one-time migration from `~/.config/legendary/user.json`.
