@@ -19,6 +19,7 @@ import (
 	"gioui.org/widget/material"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/console"
+	"github.com/Davidjc13/OpenGameHUB/internal/covers"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
 	"github.com/Davidjc13/OpenGameHUB/internal/input"
@@ -28,23 +29,31 @@ import (
 )
 
 const (
-	consoleMaxCategories = 16
-	consoleCarouselSlots = 7
+	consoleMaxCategories   = 16
+	consoleMaxCarouselSlot = 11
+	consoleCarouselSlots   = 7
 )
 
 type consoleState struct {
-	active          bool
-	hasPendingMode  bool
-	pendingWinMode  app.WindowMode
-	nav             console.NavigationState
-	categories   []console.Category
-	games        []domain.UnifiedGame
-	search       string
-	kb           *console.OnScreenKeyboard
-	kbOpen       bool
-	mediaGuide   input.MediaGuideInput
-	padRepeat    input.RepeatState
-	usingGamepad bool
+	active              bool
+	hasPendingMode      bool
+	pendingWinMode      app.WindowMode
+	nav                 console.NavigationState
+	categories          []console.Category
+	games               []domain.UnifiedGame
+	search              string
+	kb                  *console.OnScreenKeyboard
+	kbOpen              bool
+	mediaGuide          input.MediaGuideInput
+	padRepeat           input.RepeatState
+	usingGamepad        bool
+	visibleCarouselSlot int
+
+	// Tiny 96x144 cached hero backdrop (zero GPU blur cost, ~55 KB RGBA)
+	heroBackdropID      string
+	heroBackdropOp      paint.ImageOp
+	heroBackdropReady   bool
+	heroBackdropLoading string
 
 	// Interactive widgets (mouse + touch alongside gamepad/keyboard)
 	btnSearch      widget.Clickable
@@ -60,7 +69,7 @@ type consoleState struct {
 	btnMute        widget.Clickable
 	btnGuideClose  widget.Clickable
 	catBtns        [consoleMaxCategories]widget.Clickable
-	carouselBtns   [consoleCarouselSlots]widget.Clickable
+	carouselBtns   [consoleMaxCarouselSlot]widget.Clickable
 	kbBtns         [5][12]widget.Clickable
 }
 
@@ -71,6 +80,7 @@ func (a *App) initConsoleState() {
 		i18n.T("ConsoleKeyboardDone"),
 	)
 	a.console.nav = console.NavigationState{Menu: console.RegionGames}
+	a.console.visibleCarouselSlot = consoleCarouselSlots
 }
 
 func (a *App) enterConsoleModeLocked(w *app.Window) {
@@ -120,6 +130,10 @@ func (a *App) exitConsoleModeLocked(w *app.Window) {
 	a.console.kbOpen = false
 	a.console.mediaGuide.Reset()
 	a.console.padRepeat.Reset()
+	a.console.heroBackdropID = ""
+	a.console.heroBackdropOp = paint.ImageOp{}
+	a.console.heroBackdropReady = false
+	a.console.heroBackdropLoading = ""
 	if a.padPoller != nil {
 		a.padPoller.SetInteractive(false)
 	}
@@ -185,7 +199,11 @@ func (a *App) pruneConsoleCoverOpsLocked() {
 	if !a.console.active || len(a.imageOps) == 0 {
 		return
 	}
-	start, end := consoleCarouselWindow(a.console.nav.GameIndex, len(a.console.games), consoleCarouselSlots+2)
+	slots := a.console.visibleCarouselSlot
+	if slots < consoleCarouselSlots {
+		slots = consoleCarouselSlots
+	}
+	start, end := consoleCarouselWindow(a.console.nav.GameIndex, len(a.console.games), slots+2)
 	keep := make(map[string]struct{}, end-start)
 	for i := start; i < end; i++ {
 		keep[a.console.games[i].Id] = struct{}{}
@@ -220,6 +238,33 @@ func consoleCarouselWindow(focused, total, slots int) (int, int) {
 	return start, end
 }
 
+func consoleCarouselSlotsForWidth(vpW float64, compact bool) int {
+	tileW := 168.0
+	selW := 214.0
+	gap := 18.0
+	if compact {
+		tileW = 140.0
+		selW = 178.0
+		gap = 14.0
+	}
+	if vpW <= selW+40 {
+		return 1
+	}
+	availForNeighbors := vpW - selW
+	neighbors := int(availForNeighbors / (tileW + gap))
+	slots := 1 + neighbors
+	if slots%2 == 0 && slots > 1 {
+		slots--
+	}
+	if slots < 3 {
+		slots = 3
+	}
+	if slots > consoleMaxCarouselSlot {
+		slots = consoleMaxCarouselSlot
+	}
+	return slots
+}
+
 func (a *App) consoleFocusedGameLocked() *domain.UnifiedGame {
 	if len(a.console.games) == 0 {
 		return nil
@@ -229,6 +274,46 @@ func (a *App) consoleFocusedGameLocked() *domain.UnifiedGame {
 		idx = 0
 	}
 	return &a.console.games[idx]
+}
+
+// ensureConsoleHeroBackdrop decodes a tiny 96x144 RGBA thumbnail once per focused game
+// so upscaling with FilterLinear yields an Avalonia-style blurred cinema backdrop at ~55 KB RAM.
+func (a *App) ensureConsoleHeroBackdrop(game domain.UnifiedGame, w *app.Window) (paint.ImageOp, bool) {
+	a.mu.Lock()
+	if a.console.heroBackdropReady && a.console.heroBackdropID == game.Id {
+		op := a.console.heroBackdropOp
+		a.mu.Unlock()
+		return op, true
+	}
+	if game.CoverPath == "" || a.console.heroBackdropLoading == game.Id {
+		a.mu.Unlock()
+		return paint.ImageOp{}, false
+	}
+	a.console.heroBackdropLoading = game.Id
+	coverPath := game.CoverPath
+	gameID := game.Id
+	a.mu.Unlock()
+
+	go func() {
+		img, err := covers.DecodeThumbnail(coverPath, 96, 144)
+		a.mu.Lock()
+		if a.console.heroBackdropLoading == gameID {
+			a.console.heroBackdropLoading = ""
+		}
+		if err == nil && img != nil && a.console.active {
+			imgOp := paint.NewImageOp(img)
+			imgOp.Filter = paint.FilterLinear
+			a.console.heroBackdropID = gameID
+			a.console.heroBackdropOp = imgOp
+			a.console.heroBackdropReady = true
+		}
+		a.mu.Unlock()
+		if w != nil {
+			w.Invalidate()
+		}
+	}()
+
+	return paint.ImageOp{}, false
 }
 
 // handleGamepadFrame runs on the XInputPoller goroutine.
@@ -408,10 +493,18 @@ func (a *App) handleConsoleKeyEventLocked(ke key.Event, w *app.Window) bool {
 			if a.mediaCtrl != nil {
 				go a.mediaCtrl.TogglePlayPause()
 			}
-		case "M":
+		case "M", "V":
 			if a.mediaCtrl != nil {
 				go a.mediaCtrl.ToggleMute()
 			}
+		}
+		return true
+	}
+
+	if ke.Modifiers.Contain(key.ModCtrl) && ke.Name == "F" {
+		a.console.kbOpen = !a.console.kbOpen
+		if a.console.kbOpen {
+			a.console.kb.ResetFocus()
 		}
 		return true
 	}
@@ -441,13 +534,33 @@ func (a *App) handleConsoleKeyEventLocked(ke key.Event, w *app.Window) bool {
 			a.console.search = next
 			a.rebuildConsoleCatalogLocked()
 		}
-	case "F":
+	case "Q":
+		if !a.console.kbOpen {
+			a.applyConsoleInputLocked(w, input.InputPreviousCategory)
+		}
+	case "E":
+		if !a.console.kbOpen {
+			a.applyConsoleInputLocked(w, input.InputNextCategory)
+		}
+	case "F", "Y":
 		if !a.console.kbOpen {
 			a.applyConsoleInputLocked(w, input.InputFavorite)
 		}
 	case "M":
 		if !a.console.kbOpen {
 			a.console.mediaGuide.IsGuideOpen = true
+		}
+	case "V":
+		if !a.console.kbOpen && a.mediaCtrl != nil {
+			go a.mediaCtrl.ToggleMute()
+		}
+	case "+", "=":
+		if !a.console.kbOpen && a.mediaCtrl != nil {
+			go a.mediaCtrl.BumpVolume(4)
+		}
+	case "-":
+		if !a.console.kbOpen && a.mediaCtrl != nil {
+			go a.mediaCtrl.BumpVolume(-4)
 		}
 	}
 	return true
@@ -480,10 +593,10 @@ func (a *App) handleConsoleEventsLocked(gtx layout.Context, w *app.Window) {
 		go a.mediaCtrl.Next()
 	}
 	if a.console.btnVolDown.Clicked(gtx) && a.mediaCtrl != nil {
-		go a.mediaCtrl.BumpVolume(-2)
+		go a.mediaCtrl.BumpVolume(-4)
 	}
 	if a.console.btnVolUp.Clicked(gtx) && a.mediaCtrl != nil {
-		go a.mediaCtrl.BumpVolume(2)
+		go a.mediaCtrl.BumpVolume(4)
 	}
 	if a.console.btnMute.Clicked(gtx) && a.mediaCtrl != nil {
 		go a.mediaCtrl.ToggleMute()
@@ -510,8 +623,12 @@ func (a *App) handleConsoleEventsLocked(gtx layout.Context, w *app.Window) {
 		}
 	}
 
-	start, end := consoleCarouselWindow(a.console.nav.GameIndex, len(a.console.games), consoleCarouselSlots)
-	for slot := 0; slot < end-start && slot < consoleCarouselSlots; slot++ {
+	slots := a.console.visibleCarouselSlot
+	if slots < 1 {
+		slots = consoleCarouselSlots
+	}
+	start, end := consoleCarouselWindow(a.console.nav.GameIndex, len(a.console.games), slots)
+	for slot := 0; slot < end-start && slot < consoleMaxCarouselSlot; slot++ {
 		if a.console.carouselBtns[slot].Clicked(gtx) {
 			clickedIdx := start + slot
 			if clickedIdx == a.console.nav.GameIndex {
@@ -547,7 +664,17 @@ func (a *App) handleConsoleEventsLocked(gtx layout.Context, w *app.Window) {
 }
 
 func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimensions {
+	pxPerDp := float64(gtx.Metric.PxPerDp)
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	vpW := float64(gtx.Constraints.Max.X) / pxPerDp
+	vpH := float64(gtx.Constraints.Max.Y) / pxPerDp
+	compact := (vpH / 1080.0) < 0.88
+	slots := consoleCarouselSlotsForWidth(vpW-96, compact)
+
 	a.mu.Lock()
+	a.console.visibleCarouselSlot = slots
 	nav := a.console.nav
 	cats := append([]console.Category(nil), a.console.categories...)
 	games := append([]domain.UnifiedGame(nil), a.console.games...)
@@ -556,6 +683,7 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 	guideOpen := a.console.mediaGuide.IsGuideOpen
 	charging := a.console.mediaGuide.IsCharging
 	chargeProg := a.console.mediaGuide.HoldProgress
+	usingPad := a.console.usingGamepad
 	var focused *domain.UnifiedGame
 	if g := a.consoleFocusedGameLocked(); g != nil {
 		gc := *g
@@ -568,37 +696,70 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 		mediaSnap = a.mediaCtrl.Snapshot()
 	}
 
-	// Console dark cinema background + subtle platform accent band at top
-	bg := color.NRGBA{R: 11, G: 13, B: 20, A: 255}
-	paint.Fill(gtx.Ops, bg)
+	// Base dark background + low-RAM 96px cinema Hero Backdrop + 4-stop Avalonia vertical scrim
+	paint.Fill(gtx.Ops, DarkPalette.Bg)
 	if focused != nil {
-		band := PlatformColor(focused.Platform)
-		band.A = 28
-		paint.FillShape(gtx.Ops, band, clip.Rect{Max: image.Pt(gtx.Constraints.Max.X, gtx.Dp(260))}.Op())
+		if bgOp, ok := a.ensureConsoleHeroBackdrop(*focused, w); ok {
+			imgGtx := gtx
+			imgGtx.Constraints = layout.Exact(gtx.Constraints.Max)
+			widget.Image{Src: bgOp, Fit: widget.Cover}.Layout(imgGtx)
+		}
+	}
+	paintVerticalGradient(gtx.Ops, image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Constraints.Max.Y), []gradientStop{
+		{Offset: 0.00, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0x99}},
+		{Offset: 0.45, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xC4}},
+		{Offset: 0.78, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xEE}},
+		{Offset: 1.00, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xF7}},
+	})
+
+	padH := unit.Dp(48)
+	padTop := unit.Dp(32)
+	padBot := unit.Dp(28)
+	gapSection := unit.Dp(18)
+	if compact {
+		padH = unit.Dp(28)
+		padTop = unit.Dp(18)
+		padBot = unit.Dp(18)
+		gapSection = unit.Dp(12)
 	}
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(16), Left: unit.Dp(32), Right: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: padTop, Bottom: padBot, Left: padH, Right: padH}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					// Row 0: Top bar (Wordmark | Search Pill | Exit Pill)
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutConsoleTopBar(gtx, nav, search, mediaSnap)
+						return a.layoutConsoleTopBar(gtx, nav, search, compact)
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
+					// Row 1: Hero (bottom-aligned inside flexible upper region)
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return a.layoutConsoleHero(gtx, w, nav, focused)
+						return layout.SW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: gapSection}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return a.layoutConsoleHero(gtx, nav, focused, compact)
+							})
+						})
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+					// Row 2: Wrapping Category Chips
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutConsoleCategories(gtx, nav, cats)
+						return layout.Inset{Bottom: gapSection}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return a.layoutConsoleCategories(gtx, nav, cats)
+						})
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					// Row 3: Dynamic-width Horizontal Carousel (selected grows upward)
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutConsoleCarousel(gtx, w, nav, games)
+						return layout.Inset{Bottom: gapSection}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return a.layoutConsoleCarousel(gtx, w, nav, games, slots, compact)
+						})
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					// Row 4: Dynamic Gamepad / Keyboard Hints Row
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutConsoleHintsBar(gtx, nav, kbOpen, charging, chargeProg)
+						return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return a.layoutConsoleHintsBar(gtx, usingPad, kbOpen)
+						})
+					}),
+					// Row 5: Bottom-left MediaDock + bottom-right counter & clock
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.layoutConsoleFooterDock(gtx, nav, mediaSnap, charging, chargeProg, len(games))
 					}),
 				)
 			})
@@ -609,12 +770,12 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 				return layout.Dimensions{}
 			}
 			return layout.NE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(72), Right: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(84), Right: padH}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return a.layoutConsoleVolumeOSD(gtx, mediaSnap)
 				})
 			})
 		}),
-		// Media Guide Overlay
+		// Media Guide Overlay (4-column Avalonia card layout)
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 			if !guideOpen {
 				return layout.Dimensions{}
@@ -626,119 +787,198 @@ func (a *App) layoutConsoleMode(gtx layout.Context, w *app.Window) layout.Dimens
 			if !kbOpen {
 				return layout.Dimensions{}
 			}
-			return a.layoutConsoleOSK(gtx, search)
+			return a.layoutConsoleOSK(gtx, search, compact)
 		}),
 	)
 }
 
-func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationState, search string, m media.Snapshot) layout.Dimensions {
-	searchLabel := i18n.T("ConsoleSearchPlaceholder")
+func (a *App) layoutConsoleTopBar(gtx layout.Context, nav console.NavigationState, search string, compact bool) layout.Dimensions {
+	searchH := unit.Dp(48)
+	if compact {
+		searchH = unit.Dp(40)
+	}
+	searchText := i18n.T("ConsoleSearchPlaceholder")
+	searchCol := DarkPalette.Muted
 	if search != "" {
-		searchLabel = "Search: " + search
+		searchText = search
+		searchCol = DarkPalette.Text
 	}
-	mediaLabel := fmt.Sprintf("Media · %d%%", m.Volume)
-	if m.Muted {
-		mediaLabel = "Media · Muted"
-	} else if m.Available && m.Title != "" {
-		mediaLabel = fmt.Sprintf("%s · %d%%", truncate(m.Title, 24), m.Volume)
-	}
-	clock := time.Now().Format("15:04")
 
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.H6(a.theme, "OpenGameHUB")
+			lbl := material.H5(a.theme, "OpenGameHUB")
 			lbl.Color = DarkPalette.Text
 			lbl.Font.Weight = font.Bold
+			lbl.TextSize = unit.Sp(22)
+			if compact {
+				lbl.TextSize = unit.Sp(19)
+			}
 			return lbl.Layout(gtx)
 		}),
-		layout.Rigid(layout.Spacer{Width: unit.Dp(18)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.consolePillBtn(gtx, &a.console.btnSearch, searchLabel, nav.Menu == console.RegionSearch, false)
+		layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				maxW := gtx.Dp(560)
+				if gtx.Constraints.Max.X < maxW {
+					maxW = gtx.Constraints.Max.X
+				}
+				hPx := gtx.Dp(searchH)
+				r := hPx / 2
+				return a.console.btnSearch.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints = layout.Exact(image.Pt(maxW, hPx))
+					rr := clip.RRect{Rect: image.Rect(0, 0, maxW, hPx), NW: r, NE: r, SW: r, SE: r}
+					bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
+					if a.console.btnSearch.Hovered() {
+						bg = color.NRGBA{R: 0x26, G: 0x2D, B: 0x3E, A: 0xEE}
+					}
+					paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+					borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x30}
+					borderW := float32(gtx.Dp(1))
+					if nav.Menu == console.RegionSearch {
+						borderCol = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+						borderW = float32(gtx.Dp(2))
+					}
+					paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+					layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return DrawIcon(gtx, IconSearch, unit.Dp(16), DarkPalette.Muted)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Body1(a.theme, searchText)
+									lbl.Color = searchCol
+									lbl.TextSize = unit.Sp(14)
+									lbl.MaxLines = 1
+									return lbl.Layout(gtx)
+								}),
+							)
+						})
+					})
+					return layout.Dimensions{Size: image.Pt(maxW, hPx)}
+				})
+			})
 		}),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(20)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.consolePillBtn(gtx, &a.console.btnMediaPill, mediaLabel, nav.Menu == console.RegionMedia, false)
-		}),
-		layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Body1(a.theme, clock)
-			lbl.Color = DarkPalette.Muted
-			lbl.Font.Weight = font.Medium
-			return lbl.Layout(gtx)
-		}),
-		layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.consolePillBtn(gtx, &a.console.btnExit, i18n.T("ExitConsoleMode"), nav.Menu == console.RegionExit, false)
+			return a.consoleRoundPill(gtx, &a.console.btnExit, i18n.T("ExitConsoleMode"), nav.Menu == console.RegionExit, false, unit.Dp(24))
 		}),
 	)
 }
 
-func (a *App) layoutConsoleHero(gtx layout.Context, w *app.Window, nav console.NavigationState, focused *domain.UnifiedGame) layout.Dimensions {
+func (a *App) layoutConsoleHero(gtx layout.Context, nav console.NavigationState, focused *domain.UnifiedGame, compact bool) layout.Dimensions {
 	if focused == nil {
-		lbl := material.H6(a.theme, i18n.T("ConsoleEmpty"))
+		lbl := material.H5(a.theme, i18n.T("ConsoleEmpty"))
 		lbl.Color = DarkPalette.Muted
-		return layout.Center.Layout(gtx, lbl.Layout)
+		return lbl.Layout(gtx)
 	}
 
 	g := *focused
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+	status := i18n.T("NotInstalled")
+	actionLabel := i18n.T("Install")
+	if g.IsInstalled {
+		status = i18n.T("Installed")
+		actionLabel = i18n.T("Play")
+	}
+	meta := status
+	if g.PlaytimeMinutes > 0 {
+		meta = fmt.Sprintf("%s  ·  %s", status, i18n.T("PlaytimePlayed", g.PlaytimeMinutes/60, g.PlaytimeMinutes%60))
+	}
+	if len(g.AlternateListings) > 0 {
+		meta += fmt.Sprintf("  ·  +%d", len(g.AlternateListings))
+	}
+
+	titleSp := unit.Sp(52)
+	playW, playH := unit.Dp(220), unit.Dp(60)
+	if compact {
+		titleSp = unit.Sp(38)
+		playW, playH = unit.Dp(180), unit.Dp(50)
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		// Platform kicker badge + meta
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			pw, ph := gtx.Dp(196), gtx.Dp(262)
-			gtx.Constraints = layout.Exact(image.Pt(pw, ph))
-			return widget.Border{Color: PlatformColor(g.Platform), Width: unit.Dp(2), CornerRadius: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				if imgOp, ok := a.ensureCoverLoaded(g, w, true); ok {
-					return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
-				}
-				pCol := PlatformColor(g.Platform)
-				pCol.A = 70
-				paint.FillShape(gtx.Ops, pCol, clip.RRect{Rect: image.Rect(0, 0, pw, ph), SE: 10, SW: 10, NW: 10, NE: 10}.Op(gtx.Ops))
-				lbl := material.Body2(a.theme, g.Platform.Label())
-				lbl.Color = DarkPalette.Text
-				return layout.Center.Layout(gtx, lbl.Layout)
+			return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaBadge(gtx, PlatformColor(g.Platform), DarkPalette.TextOnCover, strings.ToUpper(g.Platform.Label()))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body1(a.theme, meta)
+						lbl.Color = color.NRGBA{R: 0xC6, G: 0xCF, B: 0xE2, A: 0xFF}
+						lbl.TextSize = unit.Sp(15)
+						return lbl.Layout(gtx)
+					}),
+				)
 			})
 		}),
-		layout.Rigid(layout.Spacer{Width: unit.Dp(28)}.Layout),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			status := "Cloud"
-			actionLabel := "Install"
-			if g.IsInstalled {
-				status = i18n.T("Installed")
-				actionLabel = i18n.T("MediaPlay")
+		// Large Hero Title
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			maxTitleW := gtx.Dp(860)
+			if gtx.Constraints.Max.X < maxTitleW {
+				maxTitleW = gtx.Constraints.Max.X
 			}
-			meta := fmt.Sprintf("%s  ·  %s  ·  %.1fh", g.Platform.Label(), status, float64(g.PlaytimeMinutes)/60.0)
-			if len(g.AlternateListings) > 0 {
-				meta += fmt.Sprintf("  ·  +%d stores", len(g.AlternateListings))
-			}
-			favLabel := i18n.T("ConsoleFavorites")
-			if g.IsFavorite {
-				favLabel = "* " + favLabel
-			}
-
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			gtx.Constraints.Max.X = maxTitleW
+			lbl := material.H2(a.theme, g.Title)
+			lbl.Color = DarkPalette.Text
+			lbl.Font.Weight = font.Bold
+			lbl.TextSize = titleSp
+			lbl.MaxLines = 2
+			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, lbl.Layout)
+		}),
+		// Giant Play pill (220x60 / 180x50, Radius 32) + Favorite pill
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					lbl := material.H4(a.theme, g.Title)
-					lbl.Color = DarkPalette.Text
-					lbl.Font.Weight = font.Bold
-					lbl.MaxLines = 2
-					return lbl.Layout(gtx)
+					wPx, hPx := gtx.Dp(playW), gtx.Dp(playH)
+					r := hPx / 2
+					return a.console.btnPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints = layout.Exact(image.Pt(wPx, hPx))
+						bg := DarkPalette.Accent
+						if a.console.btnPlay.Hovered() {
+							bg = DarkPalette.AccentHover
+						}
+						rr := clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), NW: r, NE: r, SW: r, SE: r}
+						paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+						if nav.Menu == console.RegionPlay {
+							paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(2))}.Op())
+						}
+						layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.H6(a.theme, actionLabel)
+							lbl.Color = DarkPalette.TextOnCover
+							lbl.Font.Weight = font.SemiBold
+							lbl.TextSize = unit.Sp(18)
+							return lbl.Layout(gtx)
+						})
+						return layout.Dimensions{Size: image.Pt(wPx, hPx)}
+					})
 				}),
-				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Body1(a.theme, meta)
-					lbl.Color = DarkPalette.Muted
-					return lbl.Layout(gtx)
-				}),
-				layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.consolePillBtn(gtx, &a.console.btnPlay, actionLabel, nav.Menu == console.RegionPlay, true)
-						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.consolePillBtn(gtx, &a.console.btnFav, favLabel, false, g.IsFavorite)
-						}),
-					)
+					hPx := gtx.Dp(playH)
+					r := hPx / 2
+					return a.console.btnFav.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints = layout.Exact(image.Pt(hPx, hPx))
+						bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
+						if a.console.btnFav.Hovered() {
+							bg = DarkPalette.CardHover
+						}
+						rr := clip.RRect{Rect: image.Rect(0, 0, hPx, hPx), NW: r, NE: r, SW: r, SE: r}
+						paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+						paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x30}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+						icon := IconHeartOutline
+						col := DarkPalette.Text
+						if g.IsFavorite {
+							icon = IconHeart
+							col = DarkPalette.Favorite
+						}
+						layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return DrawIcon(gtx, icon, unit.Dp(22), col)
+						})
+						return layout.Dimensions{Size: image.Pt(hPx, hPx)}
+					})
 				}),
 			)
 		}),
@@ -746,365 +986,721 @@ func (a *App) layoutConsoleHero(gtx layout.Context, w *app.Window, nav console.N
 }
 
 func (a *App) layoutConsoleCategories(gtx layout.Context, nav console.NavigationState, cats []console.Category) layout.Dimensions {
-	var children []layout.FlexChild
+	if len(cats) == 0 {
+		return layout.Dimensions{}
+	}
+	maxW := gtx.Constraints.Max.X
+	gapX := gtx.Dp(8)
+	gapY := gtx.Dp(8)
+	x, y, rowH := 0, 0, 0
+
 	for i, cat := range cats {
 		if i >= consoleMaxCategories {
 			break
 		}
-		idx := i
 		label := consoleCategoryLabel(cat)
-		selected := idx == nav.CategoryIndex
+		selected := i == nav.CategoryIndex
 		focused := selected && nav.Menu == console.RegionCategories
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return a.consolePillBtn(gtx, &a.console.catBtns[idx], label, focused, selected)
-			})
-		}))
+
+		macro := op.Record(gtx.Ops)
+		cgtx := gtx
+		cgtx.Constraints.Min = image.Point{}
+		dims := a.consoleRoundPill(cgtx, &a.console.catBtns[i], label, focused, selected, unit.Dp(20))
+		call := macro.Stop()
+
+		if x > 0 && x+dims.Size.X > maxW {
+			x = 0
+			y += rowH + gapY
+			rowH = 0
+		}
+		st := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		st.Pop()
+		x += dims.Size.X + gapX
+		if dims.Size.Y > rowH {
+			rowH = dims.Size.Y
+		}
 	}
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+	return layout.Dimensions{Size: image.Pt(maxW, y+rowH)}
 }
 
 func consoleCategoryLabel(c console.Category) string {
 	switch c.Kind {
 	case console.CategoryAll:
-		return i18n.T("AllGames")
+		return i18n.T("ConsoleAll")
 	case console.CategoryInstalled:
-		return i18n.T("Installed")
+		return i18n.T("ConsoleInstalled")
 	case console.CategoryFavorites:
-		return i18n.T("Favorites")
+		return i18n.T("ConsoleFavorites")
 	default:
 		return c.Platform.Label()
 	}
 }
 
-func (a *App) layoutConsoleCarousel(gtx layout.Context, w *app.Window, nav console.NavigationState, games []domain.UnifiedGame) layout.Dimensions {
+func (a *App) layoutConsoleCarousel(gtx layout.Context, w *app.Window, nav console.NavigationState, games []domain.UnifiedGame, slots int, compact bool) layout.Dimensions {
+	selW, selH := gtx.Dp(214), gtx.Dp(321)
+	tileW, tileH := gtx.Dp(168), gtx.Dp(252)
+	gap := unit.Dp(18)
+	if compact {
+		selW, selH = gtx.Dp(178), gtx.Dp(267)
+		tileW, tileH = gtx.Dp(140), gtx.Dp(210)
+		gap = unit.Dp(14)
+	}
 	if len(games) == 0 {
-		return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, gtx.Dp(210))}
+		return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, tileH)}
 	}
 
-	start, end := consoleCarouselWindow(nav.GameIndex, len(games), consoleCarouselSlots)
+	start, end := consoleCarouselWindow(nav.GameIndex, len(games), slots)
 	var cards []layout.FlexChild
 	for idx := start; idx < end; idx++ {
 		slot := idx - start
+		if slot >= consoleMaxCarouselSlot {
+			break
+		}
 		g := games[idx]
 		isFocused := idx == nav.GameIndex
 		inGames := nav.Menu == console.RegionGames
 
-		cw, ch := gtx.Dp(136), gtx.Dp(182)
+		cw, ch := tileW, tileH
 		if isFocused {
-			cw, ch = gtx.Dp(168), gtx.Dp(224)
+			cw, ch = selW, selH
 		}
 		cards = append(cards, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Right: gap}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return a.console.carouselBtns[slot].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					borderCol := DarkPalette.Border
-					borderW := unit.Dp(1)
-					if isFocused {
-						borderCol = DarkPalette.Accent
-						if inGames {
-							borderW = unit.Dp(3)
-						} else {
-							borderW = unit.Dp(2)
-						}
-					}
 					gtx.Constraints = layout.Exact(image.Pt(cw, ch))
-					return widget.Border{Color: borderCol, Width: borderW, CornerRadius: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Stack{}.Layout(gtx,
-							layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-								if imgOp, ok := a.ensureCoverLoaded(g, w, false); ok {
-									return widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
-								}
-								pCol := PlatformColor(g.Platform)
-								pCol.A = 65
-								paint.FillShape(gtx.Ops, pCol, clip.RRect{Rect: image.Rect(0, 0, cw, ch), SE: 10, SW: 10, NW: 10, NE: 10}.Op(gtx.Ops))
-								return layout.Dimensions{Size: image.Pt(cw, ch)}
-							}),
-							layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-								return layout.SW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									scrim := color.NRGBA{R: 8, G: 10, B: 16, A: 205}
-									macro := op.Record(gtx.Ops)
-									dims := layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(5), Left: unit.Dp(7), Right: unit.Dp(7)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										lbl := material.Caption(a.theme, truncate(g.Title, 18))
-										lbl.Color = DarkPalette.Text
-										lbl.TextSize = unit.Sp(11)
-										lbl.MaxLines = 1
-										return lbl.Layout(gtx)
-									})
-									call := macro.Stop()
-									paint.FillShape(gtx.Ops, scrim, clip.Rect{Max: image.Pt(cw, dims.Size.Y)}.Op())
-									call.Add(gtx.Ops)
-									return dims
-								})
-							}),
-						)
+					r := gtx.Dp(16)
+					rr := clip.RRect{Rect: image.Rect(0, 0, cw, ch), NW: r, NE: r, SW: r, SE: r}
+					st := rr.Push(gtx.Ops)
+
+					paint.FillShape(gtx.Ops, DarkPalette.BgCover, clip.Rect{Max: image.Pt(cw, ch)}.Op())
+					if imgOp, ok := a.ensureCoverLoaded(g, w, isFocused); ok {
+						widget.Image{Src: imgOp, Fit: widget.Cover}.Layout(gtx)
+					} else {
+						paint.FillShape(gtx.Ops, PlatformPlaceholderColor(g.Platform, g.IsInstalled), clip.Rect{Max: image.Pt(cw, ch)}.Op())
+						lbl := material.Caption(a.theme, g.Platform.Label())
+						lbl.Color = DarkPalette.Muted
+						layout.Center.Layout(gtx, lbl.Layout)
+					}
+
+					if !g.IsInstalled {
+						paint.FillShape(gtx.Ops, DarkPalette.OverlayDim, clip.Rect{Max: image.Pt(cw, ch)}.Op())
+					}
+
+					// Bottom gradient scrim + title
+					scrimH := gtx.Dp(86)
+					paintVerticalGradient(gtx.Ops, image.Rect(0, ch-scrimH, cw, ch), []gradientStop{
+						{Offset: 0.0, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0x00}},
+						{Offset: 1.0, Color: color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xEE}},
 					})
+					layout.SW.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Body2(a.theme, g.Title)
+							lbl.Color = DarkPalette.TextOnCover
+							lbl.Font.Weight = font.SemiBold
+							lbl.TextSize = unit.Sp(13)
+							lbl.MaxLines = 2
+							return lbl.Layout(gtx)
+						})
+					})
+
+					// Circular top-right favorite badge
+					if g.IsFavorite {
+						layout.NE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								sz := gtx.Dp(28)
+								hr := sz / 2
+								paint.FillShape(gtx.Ops, color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xCC}, clip.RRect{
+									Rect: image.Rect(0, 0, sz, sz), NW: hr, NE: hr, SW: hr, SE: hr,
+								}.Op(gtx.Ops))
+								cgtx := gtx
+								cgtx.Constraints = layout.Exact(image.Pt(sz, sz))
+								return layout.Center.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
+									return DrawIcon(gtx, IconStar, unit.Dp(14), DarkPalette.Favorite)
+								})
+							})
+						})
+					}
+
+					st.Pop()
+
+					// Crisp 3dp white border on focused tile (2dp subtle accent if focus is on another region)
+					if isFocused {
+						borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+						borderW := float32(gtx.Dp(3))
+						if !inGames {
+							borderCol = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x88}
+							borderW = float32(gtx.Dp(2))
+						}
+						paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+					} else {
+						paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x22}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+					}
+
+					return layout.Dimensions{Size: image.Pt(cw, ch)}
 				})
 			})
 		}))
 	}
 
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(gtx, cards...)
-		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Caption(a.theme, fmt.Sprintf("%d / %d", nav.GameIndex+1, len(games)))
-			lbl.Color = DarkPalette.Muted
-			return lbl.Layout(gtx)
-		}),
-	)
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.End}.Layout(gtx, cards...)
 }
 
-func (a *App) layoutConsoleHintsBar(gtx layout.Context, nav console.NavigationState, kbOpen, charging bool, chargeProg float64) layout.Dimensions {
-	hints := fmt.Sprintf("[A / Enter] %s   ·   [Y / F] %s   ·   [LB/RB / Tab] %s   ·   [Hold X / M] %s   ·   [Back] %s   ·   [B / Esc] %s",
-		i18n.T("MediaPlay"),
-		i18n.T("ConsoleFavorites"),
-		i18n.T("ConsoleHintCategories"),
-		i18n.T("ConsoleMediaGuideTitle"),
-		i18n.T("ConsoleHintSearch"),
-		i18n.T("ExitConsoleMode"),
-	)
+func (a *App) layoutConsoleHintsBar(gtx layout.Context, usingGamepad, kbOpen bool) layout.Dimensions {
+	type hintSpec struct {
+		glyph  string
+		label  string
+		bg     color.NRGBA
+		circle bool
+	}
+	var specs []hintSpec
 	if kbOpen {
-		hints = fmt.Sprintf("[A / Enter] %s   ·   [Arrows / Stick] %s   ·   [B / Esc] %s",
-			i18n.T("ConsoleHintConfirm"),
-			i18n.T("ConsoleHintMove"),
-			i18n.T("ConsoleMediaGuideClose"),
-		)
+		if usingGamepad {
+			specs = []hintSpec{
+				{"A", i18n.T("ConsoleHintConfirm"), color.NRGBA{R: 0x3E, G: 0xB0, B: 0x48, A: 0xFF}, true},
+				{"D-pad", i18n.T("ConsoleHintMove"), color.NRGBA{R: 0x26, G: 0x2D, B: 0x3E, A: 0xEE}, false},
+				{"B", i18n.T("ConsoleMediaGuideClose"), color.NRGBA{R: 0xE2, G: 0x4B, B: 0x4A, A: 0xFF}, true},
+			}
+		} else {
+			specs = []hintSpec{
+				{"Enter", i18n.T("ConsoleHintConfirm"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+				{"Arrows", i18n.T("ConsoleHintMove"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+				{"Esc", i18n.T("ConsoleMediaGuideClose"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+			}
+		}
+	} else if usingGamepad {
+		specs = []hintSpec{
+			{"A", i18n.T("Play"), color.NRGBA{R: 0x3E, G: 0xB0, B: 0x48, A: 0xFF}, true},
+			{"Y", i18n.T("ConsoleFavorites"), color.NRGBA{R: 0xF2, G: 0xC1, B: 0x4E, A: 0xFF}, true},
+			{"X", i18n.T("ConsoleMediaGuideTitle"), color.NRGBA{R: 0x3D, G: 0x6A, B: 0xF2, A: 0xFF}, true},
+			{"LB/RB", i18n.T("ConsoleHintCategories"), color.NRGBA{R: 0x26, G: 0x2D, B: 0x3E, A: 0xEE}, false},
+			{"View", i18n.T("ConsoleHintSearch"), color.NRGBA{R: 0x26, G: 0x2D, B: 0x3E, A: 0xEE}, false},
+			{"B", i18n.T("ExitConsoleMode"), color.NRGBA{R: 0xE2, G: 0x4B, B: 0x4A, A: 0xFF}, true},
+		}
+	} else {
+		specs = []hintSpec{
+			{"Enter", i18n.T("Play"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+			{"Y", i18n.T("ConsoleFavorites"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+			{"Q / E", i18n.T("ConsoleHintCategories"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+			{"M", i18n.T("ConsoleMediaGuideTitle"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+			{"Ctrl+F", i18n.T("ConsoleHintSearch"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+			{"Esc", i18n.T("ExitConsoleMode"), color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xEE}, false},
+		}
+	}
+
+	children := make([]layout.FlexChild, 0, len(specs)*2)
+	for i, sp := range specs {
+		s := sp
+		if i > 0 {
+			children = append(children, layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout))
+		}
+		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if s.circle {
+						sz := gtx.Dp(22)
+						hr := sz / 2
+						paint.FillShape(gtx.Ops, s.bg, clip.RRect{Rect: image.Rect(0, 0, sz, sz), NW: hr, NE: hr, SW: hr, SE: hr}.Op(gtx.Ops))
+						cgtx := gtx
+						cgtx.Constraints = layout.Exact(image.Pt(sz, sz))
+						layout.Center.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Caption(a.theme, s.glyph)
+							lbl.Color = color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xFF}
+							if s.glyph == "X" || s.glyph == "B" {
+								lbl.Color = DarkPalette.TextOnCover
+							}
+							lbl.Font.Weight = font.Bold
+							lbl.TextSize = unit.Sp(11)
+							return lbl.Layout(gtx)
+						})
+						return layout.Dimensions{Size: image.Pt(sz, sz)}
+					}
+					// Keycap / shoulder pill
+					macro := op.Record(gtx.Ops)
+					dims := layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.theme, s.glyph)
+						lbl.Color = DarkPalette.Text
+						lbl.Font.Weight = font.SemiBold
+						lbl.TextSize = unit.Sp(11)
+						return lbl.Layout(gtx)
+					})
+					call := macro.Stop()
+					r := gtx.Dp(6)
+					rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+					paint.FillShape(gtx.Ops, s.bg, rr.Op(gtx.Ops))
+					paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+					call.Add(gtx.Ops)
+					return dims
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Caption(a.theme, s.label)
+					lbl.Color = color.NRGBA{R: 0xC6, G: 0xCF, B: 0xE2, A: 0xFF}
+					lbl.TextSize = unit.Sp(12)
+					return lbl.Layout(gtx)
+				}),
+			)
+		}))
+	}
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+}
+
+// layoutConsoleFooterDock renders Avalonia's bottom-left MediaDock (Radius 18, Prev / blue Play-Pause with hold-X charge arc / Next / Volume / Track)
+// plus bottom-right carousel index & clock.
+func (a *App) layoutConsoleFooterDock(gtx layout.Context, nav console.NavigationState, m media.Snapshot, charging bool, chargeProg float64, totalGames int) layout.Dimensions {
+	trackTitle := m.Title
+	if trackTitle == "" {
+		trackTitle = i18n.T("ConsoleMediaGuideTitle")
+	}
+	trackSub := m.Artist
+	if trackSub == "" {
+		trackSub = m.SourceApp
+	}
+	volIcon := IconVolume
+	volLabel := fmt.Sprintf("%d%%", m.Volume)
+	if m.Muted {
+		volIcon = IconMute
+		volLabel = i18n.T("MediaMuted")
+	}
+	playIcon := IconPlay
+	if m.IsPlaying {
+		playIcon = IconPause
 	}
 
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Caption(a.theme, hints)
-			lbl.Color = DarkPalette.Muted
-			return lbl.Layout(gtx)
-		}),
+		// Bottom-left MediaDock
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			if !charging {
-				return layout.Dimensions{}
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaIconBtn(gtx, &a.console.btnMediaPrev, IconPrev, color.NRGBA{}, DarkPalette.Text, unit.Dp(32))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					// Circular blue Play/Pause button with hold-X charge ring
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						sz := gtx.Dp(40)
+						hr := sz / 2
+						return a.console.btnMediaToggle.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints = layout.Exact(image.Pt(sz, sz))
+							bg := DarkPalette.Accent
+							if a.console.btnMediaToggle.Hovered() {
+								bg = DarkPalette.AccentHover
+							}
+							paint.FillShape(gtx.Ops, bg, clip.RRect{Rect: image.Rect(0, 0, sz, sz), NW: hr, NE: hr, SW: hr, SE: hr}.Op(gtx.Ops))
+							layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return DrawIcon(gtx, playIcon, unit.Dp(18), DarkPalette.TextOnCover)
+							})
+							if charging && chargeProg > 0 {
+								cx := float32(sz) / 2
+								DrawArcRing(gtx.Ops, cx, cx, cx-float32(gtx.Dp(2)), float32(gtx.Dp(3)), -90, chargeProg*360, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})
+							}
+							return layout.Dimensions{Size: image.Pt(sz, sz)}
+						})
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaIconBtn(gtx, &a.console.btnMediaNext, IconNext, color.NRGBA{}, DarkPalette.Text, unit.Dp(32))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.avaloniaIconBtn(gtx, &a.console.btnMute, volIcon, color.NRGBA{}, DarkPalette.Muted, unit.Dp(30))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Caption(a.theme, volLabel)
+						lbl.Color = DarkPalette.Muted
+						lbl.TextSize = unit.Sp(12)
+						return lbl.Layout(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+					// Clickable track readout opens MediaGuide
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.console.btnMediaPill.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							var rows []layout.FlexChild
+							rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Body2(a.theme, truncate(trackTitle, 28))
+								lbl.Color = DarkPalette.Text
+								lbl.Font.Weight = font.SemiBold
+								lbl.TextSize = unit.Sp(12)
+								lbl.MaxLines = 1
+								return lbl.Layout(gtx)
+							}))
+							if trackSub != "" {
+								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Caption(a.theme, truncate(trackSub, 28))
+									lbl.Color = DarkPalette.Muted
+									lbl.TextSize = unit.Sp(10)
+									lbl.MaxLines = 1
+									return lbl.Layout(gtx)
+								}))
+							}
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+						})
+					}),
+				)
+			})
+			call := macro.Stop()
+			r := gtx.Dp(18)
+			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+			paint.FillShape(gtx.Ops, color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}, rr.Op(gtx.Ops))
+			borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x26}
+			borderW := float32(gtx.Dp(1))
+			if nav.Menu == console.RegionMedia {
+				borderCol = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+				borderW = float32(gtx.Dp(2))
 			}
-			wPx := gtx.Dp(120)
-			hPx := gtx.Dp(8)
-			fillW := int(float64(wPx) * chargeProg)
-			paint.FillShape(gtx.Ops, DarkPalette.Surface, clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), SE: 4, SW: 4, NW: 4, NE: 4}.Op(gtx.Ops))
-			if fillW > 0 {
-				paint.FillShape(gtx.Ops, DarkPalette.Accent, clip.RRect{Rect: image.Rect(0, 0, fillW, hPx), SE: 4, SW: 4, NW: 4, NE: 4}.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+			call.Add(gtx.Ops)
+			return dims
+		}),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
+		// Bottom-right game counter + clock
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			meta := time.Now().Format("15:04")
+			if totalGames > 0 {
+				meta = fmt.Sprintf("%d / %d   ·   %s", nav.GameIndex+1, totalGames, meta)
 			}
-			return layout.Dimensions{Size: image.Pt(wPx, hPx)}
+			lbl := material.Body2(a.theme, meta)
+			lbl.Color = DarkPalette.Muted
+			lbl.Font.Weight = font.Medium
+			lbl.TextSize = unit.Sp(13)
+			return lbl.Layout(gtx)
 		}),
 	)
 }
 
 func (a *App) layoutConsoleVolumeOSD(gtx layout.Context, m media.Snapshot) layout.Dimensions {
-	text := fmt.Sprintf("%s: %d%%", m.OSDText, m.Volume)
+	icon := IconVolume
+	text := fmt.Sprintf("%s  %d%%", m.OSDText, m.Volume)
 	if m.Muted {
+		icon = IconMute
 		text = i18n.T("MediaMuted")
 	}
-	return widget.Border{Color: DarkPalette.Accent, Width: unit.Dp(1), CornerRadius: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	macro := op.Record(gtx.Ops)
+	dims := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return DrawIcon(gtx, icon, unit.Dp(16), DarkPalette.Accent)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Body2(a.theme, text)
+						lbl.Color = DarkPalette.Text
+						lbl.Font.Weight = font.SemiBold
+						return lbl.Layout(gtx)
+					}),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				wPx, hPx := gtx.Dp(180), gtx.Dp(6)
+				fillW := wPx * m.Volume / 100
+				if m.Muted {
+					fillW = 0
+				}
+				paint.FillShape(gtx.Ops, DarkPalette.Border, clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), SE: 3, SW: 3, NW: 3, NE: 3}.Op(gtx.Ops))
+				if fillW > 0 {
+					paint.FillShape(gtx.Ops, DarkPalette.Accent, clip.RRect{Rect: image.Rect(0, 0, fillW, hPx), SE: 3, SW: 3, NW: 3, NE: 3}.Op(gtx.Ops))
+				}
+				return layout.Dimensions{Size: image.Pt(wPx, hPx)}
+			}),
+		)
+	})
+	call := macro.Stop()
+	r := gtx.Dp(14)
+	rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+	paint.FillShape(gtx.Ops, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xEC}, rr.Op(gtx.Ops))
+	paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+	call.Add(gtx.Ops)
+	return dims
+}
+
+// layoutConsoleMediaGuide implements Avalonia's 720dp Radius-24 4-column MediaGuide overlay.
+func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layout.Dimensions {
+	paint.Fill(gtx.Ops, color.NRGBA{R: 0x0B, G: 0x0D, B: 0x12, A: 0xBB})
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		wPx := gtx.Dp(720)
+		if maxW := gtx.Constraints.Max.X - gtx.Dp(48); wPx > maxW {
+			wPx = maxW
+		}
+		gtx.Constraints.Min.X = wPx
+		gtx.Constraints.Max.X = wPx
+
+		track := m.Title
+		if track == "" {
+			track = "System Media"
+		}
+		sub := m.Artist
+		if sub == "" {
+			sub = m.SourceApp
+		}
+		toggleTxt := i18n.T("MediaPlay")
+		toggleIcon := IconPlay
+		if m.IsPlaying {
+			toggleTxt = i18n.T("MediaPause")
+			toggleIcon = IconPause
+		}
+		volTxt := fmt.Sprintf("%s: %d%%", i18n.T("MediaVolume"), m.Volume)
+		if m.Muted {
+			volTxt = i18n.T("MediaMuted")
+		}
+
 		macro := op.Record(gtx.Ops)
-		dims := layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		dims := layout.UniformInset(unit.Dp(26)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				// Header + Close
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Body2(a.theme, text)
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.H5(a.theme, i18n.T("ConsoleMediaGuideTitle"))
+							lbl.Color = DarkPalette.Text
+							lbl.Font.Weight = font.Bold
+							return lbl.Layout(gtx)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.consoleRoundPill(gtx, &a.console.btnGuideClose, i18n.T("ConsoleMediaGuideClose"), false, false, unit.Dp(18))
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Body1(a.theme, track)
 					lbl.Color = DarkPalette.Text
-					lbl.Font.Weight = font.Medium
+					lbl.Font.Weight = font.SemiBold
 					return lbl.Layout(gtx)
 				}),
-				layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					wPx, hPx := gtx.Dp(160), gtx.Dp(6)
-					fillW := wPx * m.Volume / 100
-					if m.Muted {
-						fillW = 0
-					}
-					paint.FillShape(gtx.Ops, DarkPalette.Border, clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), SE: 3, SW: 3, NW: 3, NE: 3}.Op(gtx.Ops))
-					if fillW > 0 {
-						paint.FillShape(gtx.Ops, DarkPalette.Accent, clip.RRect{Rect: image.Rect(0, 0, fillW, hPx), SE: 3, SW: 3, NW: 3, NE: 3}.Op(gtx.Ops))
-					}
-					return layout.Dimensions{Size: image.Pt(wPx, hPx)}
+					lbl := material.Caption(a.theme, sub)
+					lbl.Color = DarkPalette.Muted
+					return lbl.Layout(gtx)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(20)}.Layout),
+				// 4-column action cards (Previous, Play/Pause, Next, Mute)
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return a.consoleMediaGuideCard(gtx, &a.console.btnMediaPrev, IconPrev, i18n.T("MediaPrevious"), false)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return a.consoleMediaGuideCard(gtx, &a.console.btnMediaToggle, toggleIcon, toggleTxt, true)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return a.consoleMediaGuideCard(gtx, &a.console.btnMediaNext, IconNext, i18n.T("MediaNext"), false)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return a.consoleMediaGuideCard(gtx, &a.console.btnMute, IconMute, i18n.T("ConsoleMediaGuideMute"), m.Muted)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
+				// Volume bar row
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.consoleRoundPill(gtx, &a.console.btnVolDown, "LT -", false, false, unit.Dp(16))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Caption(a.theme, volTxt)
+									lbl.Color = DarkPalette.Muted
+									return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, lbl.Layout)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									prog := float32(m.Volume) / 100.0
+									if m.Muted {
+										prog = 0
+									}
+									return a.avaloniaProgressBar(gtx, unit.Dp(8), prog)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.consoleRoundPill(gtx, &a.console.btnVolUp, "+ RT", false, false, unit.Dp(16))
+						}),
+					)
 				}),
 			)
 		})
 		call := macro.Stop()
-		paint.FillShape(gtx.Ops, color.NRGBA{R: 18, G: 22, B: 34, A: 245}, clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 10, SW: 10, NW: 10, NE: 10}.Op(gtx.Ops))
+		r := gtx.Dp(24)
+		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xF5}, rr.Op(gtx.Ops))
+		paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
 		call.Add(gtx.Ops)
 		return dims
 	})
 }
 
-func (a *App) layoutConsoleMediaGuide(gtx layout.Context, m media.Snapshot) layout.Dimensions {
-	paint.Fill(gtx.Ops, color.NRGBA{A: 170})
-	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		wPx, hPx := gtx.Dp(460), gtx.Dp(290)
-		gtx.Constraints = layout.Exact(image.Pt(wPx, hPx))
-		paint.FillShape(gtx.Ops, color.NRGBA{R: 20, G: 24, B: 38, A: 255}, clip.RRect{Rect: image.Rect(0, 0, wPx, hPx), SE: 14, SW: 14, NW: 14, NE: 14}.Op(gtx.Ops))
-		return widget.Border{Color: DarkPalette.Accent, Width: unit.Dp(2), CornerRadius: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(22)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				track := m.Title
-				if track == "" {
-					track = "System Media"
-				}
-				sub := m.Artist
-				if sub == "" {
-					sub = m.SourceApp
-				}
-				toggleTxt := i18n.T("MediaPlay")
-				if m.IsPlaying {
-					toggleTxt = i18n.T("MediaPause")
-				}
-				volTxt := fmt.Sprintf("%s: %d%%", i18n.T("MediaVolume"), m.Volume)
-				if m.Muted {
-					volTxt = i18n.T("MediaMuted")
-				}
-
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.H6(a.theme, i18n.T("ConsoleMediaGuideTitle"))
-						lbl.Color = DarkPalette.Text
-						lbl.Font.Weight = font.Bold
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Body1(a.theme, track)
-						lbl.Color = DarkPalette.Text
-						lbl.Font.Weight = font.Medium
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Caption(a.theme, sub)
-						lbl.Color = DarkPalette.Muted
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnMediaPrev, "<< "+i18n.T("MediaPrevious"), false, false)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnMediaToggle, toggleTxt, false, true)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnMediaNext, i18n.T("MediaNext")+" >>", false, false)
-							}),
-						)
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnVolDown, "LT -", false, false)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Body2(a.theme, volTxt)
-								lbl.Color = DarkPalette.Text
-								return layout.Center.Layout(gtx, lbl.Layout)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnVolUp, "+ RT", false, false)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnMute, i18n.T("ConsoleMediaGuideMute"), false, m.Muted)
-							}),
-						)
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.consolePillBtn(gtx, &a.console.btnGuideClose, "[B] "+i18n.T("ConsoleMediaGuideClose"), false, false)
-							}),
-						)
-					}),
-				)
-			})
+func (a *App) consoleMediaGuideCard(gtx layout.Context, click *widget.Clickable, icon IconKind, label string, highlight bool) layout.Dimensions {
+	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		bg := color.NRGBA{R: 0x1B, G: 0x21, B: 0x30, A: 0xFF}
+		if highlight {
+			bg = DarkPalette.Accent
+		} else if click.Hovered() {
+			bg = DarkPalette.CardHover
+		}
+		macro := op.Record(gtx.Ops)
+		dims := layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return DrawIcon(gtx, icon, unit.Dp(22), DarkPalette.TextOnCover)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Body2(a.theme, label)
+					lbl.Color = DarkPalette.TextOnCover
+					lbl.Font.Weight = font.Medium
+					lbl.TextSize = unit.Sp(13)
+					lbl.MaxLines = 1
+					return lbl.Layout(gtx)
+				}),
+			)
 		})
+		call := macro.Stop()
+		if gtx.Constraints.Max.X > dims.Size.X && gtx.Constraints.Max.X < 10000 {
+			dims.Size.X = gtx.Constraints.Max.X
+		}
+		r := gtx.Dp(14)
+		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+		call.Add(gtx.Ops)
+		return dims
 	})
 }
 
-func (a *App) layoutConsoleOSK(gtx layout.Context, search string) layout.Dimensions {
+// layoutConsoleOSK implements Avalonia's MaxWidth-920 Radius-24 On-Screen Keyboard with 56x48 / 140x48 keys.
+func (a *App) layoutConsoleOSK(gtx layout.Context, search string, compact bool) layout.Dimensions {
 	if a.console.kb == nil {
 		return layout.Dimensions{}
 	}
+	keyW, wideW, keyH := gtx.Dp(56), gtx.Dp(140), gtx.Dp(48)
+	if compact {
+		keyW, wideW, keyH = gtx.Dp(44), gtx.Dp(110), gtx.Dp(40)
+	}
+
 	return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Inset{Bottom: unit.Dp(48), Left: unit.Dp(80), Right: unit.Dp(80)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Bottom: unit.Dp(36), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			maxW := gtx.Dp(920)
+			if gtx.Constraints.Max.X < maxW {
+				maxW = gtx.Constraints.Max.X
+			}
+			gtx.Constraints.Max.X = maxW
+
 			macro := op.Record(gtx.Ops)
-			dims := widget.Border{Color: DarkPalette.Accent, Width: unit.Dp(2), CornerRadius: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					rows := make([]layout.FlexChild, 0, len(a.console.kb.Rows)+2)
-					queryTxt := search
-					if queryTxt == "" {
-						queryTxt = i18n.T("ConsoleSearchPlaceholder")
-					}
-					rows = append(rows,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Body1(a.theme, "> "+queryTxt)
-							lbl.Color = DarkPalette.Text
-							lbl.Font.Weight = font.Medium
-							return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, lbl.Layout)
-						}),
-					)
-					for rIdx, row := range a.console.kb.Rows {
-						r := rIdx
-						keys := row
-						rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							cells := make([]layout.FlexChild, 0, len(keys))
-							for cIdx, k := range keys {
-								c := cIdx
-								keyObj := k
-								focused := r == a.console.kb.Row && c == a.console.kb.Column
-								cells = append(cells, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Right: unit.Dp(6), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return a.consolePillBtn(gtx, &a.console.kbBtns[r][c], keyObj.Label, focused, keyObj.Kind == console.KeyDone)
-									})
-								}))
+			dims := layout.UniformInset(unit.Dp(20)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				rows := make([]layout.FlexChild, 0, len(a.console.kb.Rows)+1)
+				queryTxt := search
+				queryCol := DarkPalette.Text
+				if queryTxt == "" {
+					queryTxt = i18n.T("ConsoleSearchPlaceholder")
+					queryCol = DarkPalette.Muted
+				}
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						lbl := material.H6(a.theme, queryTxt)
+						lbl.Color = queryCol
+						lbl.Font.Weight = font.Medium
+						lbl.MaxLines = 1
+						return lbl.Layout(gtx)
+					})
+				}))
+				for rIdx, row := range a.console.kb.Rows {
+					r := rIdx
+					keys := row
+					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						cells := make([]layout.FlexChild, 0, len(keys))
+						for cIdx, k := range keys {
+							c := cIdx
+							keyObj := k
+							focused := r == a.console.kb.Row && c == a.console.kb.Column
+							kw := keyW
+							if keyObj.Wide || keyObj.Kind != console.KeyChar {
+								kw = wideW
 							}
+							cells = append(cells, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Right: unit.Dp(6), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return a.console.kbBtns[r][c].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										gtx.Constraints = layout.Exact(image.Pt(kw, keyH))
+										bg := color.NRGBA{R: 0x1B, G: 0x21, B: 0x30, A: 0xFF}
+										if keyObj.Kind == console.KeyDone {
+											bg = DarkPalette.Accent
+										} else if focused || a.console.kbBtns[r][c].Hovered() {
+											bg = DarkPalette.CardHover
+										}
+										kr := gtx.Dp(10)
+										krr := clip.RRect{Rect: image.Rect(0, 0, kw, keyH), NW: kr, NE: kr, SW: kr, SE: kr}
+										paint.FillShape(gtx.Ops, bg, krr.Op(gtx.Ops))
+										if focused {
+											paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, clip.Stroke{Path: krr.Path(gtx.Ops), Width: float32(gtx.Dp(2))}.Op())
+										}
+										layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Body2(a.theme, keyObj.Label)
+											lbl.Color = DarkPalette.TextOnCover
+											lbl.Font.Weight = font.SemiBold
+											lbl.TextSize = unit.Sp(14)
+											return lbl.Layout(gtx)
+										})
+										return layout.Dimensions{Size: image.Pt(kw, keyH)}
+									})
+								})
+							}))
+						}
+						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
-						}))
-					}
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
-				})
+						})
+					}))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 			})
 			call := macro.Stop()
-			paint.FillShape(gtx.Ops, color.NRGBA{R: 16, G: 20, B: 32, A: 248}, clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), SE: 12, SW: 12, NW: 12, NE: 12}.Op(gtx.Ops))
+			r := gtx.Dp(24)
+			rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+			paint.FillShape(gtx.Ops, color.NRGBA{R: 0x14, G: 0x18, B: 0x22, A: 0xF5}, rr.Op(gtx.Ops))
+			paint.FillShape(gtx.Ops, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}, clip.Stroke{Path: rr.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
 			call.Add(gtx.Ops)
 			return dims
 		})
 	})
 }
 
-func (a *App) consolePillBtn(gtx layout.Context, click *widget.Clickable, label string, focused, primary bool) layout.Dimensions {
-	bg := color.NRGBA{R: 28, G: 34, B: 52, A: 235}
-	fg := DarkPalette.Text
-	border := DarkPalette.Border
-	if primary {
-		bg = DarkPalette.Accent
-		fg = DarkPalette.Text
-		border = DarkPalette.Accent
-	}
-	if focused {
-		border = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-		if !primary {
-			bg = color.NRGBA{R: 52, G: 66, B: 108, A: 255}
+func (a *App) consoleRoundPill(gtx layout.Context, click *widget.Clickable, label string, focused, selected bool, radius unit.Dp) layout.Dimensions {
+	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		bg := color.NRGBA{R: 0x1A, G: 0x20, B: 0x30, A: 0xCC}
+		if selected {
+			bg = DarkPalette.Accent
+		} else if click.Hovered() {
+			bg = DarkPalette.CardHover
 		}
-	}
-	borderW := unit.Dp(1)
-	if focused {
-		borderW = unit.Dp(2)
-	}
-	return widget.Border{Color: border, Width: borderW, CornerRadius: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		btn := material.Button(a.theme, click, strings.TrimSpace(label))
-		btn.Background = bg
-		btn.Color = fg
-		btn.CornerRadius = unit.Dp(8)
-		btn.TextSize = ScaledSp(13, a.fontScale)
-		btn.Inset = layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(14), Right: unit.Dp(14)}
-		return btn.Layout(gtx)
+		macro := op.Record(gtx.Ops)
+		dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Body2(a.theme, strings.TrimSpace(label))
+			lbl.Color = DarkPalette.TextOnCover
+			lbl.Font.Weight = font.SemiBold
+			lbl.TextSize = unit.Sp(13)
+			lbl.MaxLines = 1
+			return lbl.Layout(gtx)
+		})
+		call := macro.Stop()
+		r := gtx.Dp(radius)
+		rr := clip.RRect{Rect: image.Rect(0, 0, dims.Size.X, dims.Size.Y), NW: r, NE: r, SW: r, SE: r}
+		paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+		borderCol := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x28}
+		borderW := float32(gtx.Dp(1))
+		if focused {
+			borderCol = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+			borderW = float32(gtx.Dp(2))
+		}
+		paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+		call.Add(gtx.Ops)
+		return dims
 	})
 }
