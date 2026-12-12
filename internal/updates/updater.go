@@ -5,16 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const ReleasesAPIURL = "https://api.github.com/repos/Davidjc13/OpenGameHUB/releases?per_page=30"
+
+var ErrNoChecksum = errors.New("release does not provide a .sha256 checksum asset")
 
 type ReleaseInfo struct {
 	TagName             string
@@ -189,4 +195,143 @@ func GetLatestRelease(ctx context.Context, client *http.Client) (*ReleaseInfo, e
 		}
 	}
 	return best, nil
+}
+
+// ParseSHA256Text extracts a 64-character lowercase hex digest from a standard .sha256 file.
+func ParseSHA256Text(raw string) (string, error) {
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		cand := strings.ToLower(strings.TrimPrefix(fields[0], "\uFEFF"))
+		if len(cand) == 64 {
+			if _, err := hex.DecodeString(cand); err == nil {
+				return cand, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no valid sha256 digest found")
+}
+
+func isAllowedUpdateHost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	allowed := []string{
+		"github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"github-releases.githubusercontent.com",
+	}
+	for _, suffix := range allowed {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// DownloadAndVerifyInstaller downloads the .sha256 digest and installer binary into destDir,
+// verifies SHA-256 integrity, and returns the verified installer path.
+func DownloadAndVerifyInstaller(ctx context.Context, client *http.Client, rel ReleaseInfo, destDir string) (string, error) {
+	if strings.TrimSpace(rel.ChecksumDownloadURL) == "" {
+		return "", ErrNoChecksum
+	}
+	if !isAllowedUpdateHost(rel.DownloadURL) || !isAllowedUpdateHost(rel.ChecksumDownloadURL) {
+		return "", fmt.Errorf("refusing untrusted update download host")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+
+	// 1. Fetch expected SHA-256 digest
+	csReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.ChecksumDownloadURL, nil)
+	if err != nil {
+		return "", err
+	}
+	csReq.Header.Set("User-Agent", "OpenGameHUB/1.0")
+	csResp, err := client.Do(csReq)
+	if err != nil {
+		return "", err
+	}
+	csBody, csErr := io.ReadAll(io.LimitReader(csResp.Body, 4096))
+	_ = csResp.Body.Close()
+	if csErr != nil {
+		return "", csErr
+	}
+	if csResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("checksum HTTP %d", csResp.StatusCode)
+	}
+	expectedHash, err := ParseSHA256Text(string(csBody))
+	if err != nil {
+		return "", err
+	}
+
+	// 2. Download installer binary to temp file
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", err
+	}
+	assetName := filepath.Base(rel.AssetName)
+	if assetName == "" || assetName == "." || assetName == string(filepath.Separator) {
+		assetName = "OpenGameHUB-Setup.exe"
+	}
+	finalPath := filepath.Join(destDir, assetName)
+	tmpPath := finalPath + ".tmp"
+
+	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.DownloadURL, nil)
+	if err != nil {
+		return "", err
+	}
+	dlReq.Header.Set("User-Agent", "OpenGameHUB/1.0")
+	dlResp, err := client.Do(dlReq)
+	if err != nil {
+		return "", err
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("installer HTTP %d", dlResp.StatusCode)
+	}
+
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(out, dlResp.Body)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		if copyErr != nil {
+			return "", copyErr
+		}
+		return "", closeErr
+	}
+
+	// 3. Verify SHA-256 before moving into place
+	if err := VerifyFileSHA256(tmpPath, expectedHash); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	_ = os.Remove(finalPath)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return finalPath, nil
+}
+
+// LaunchSilentUpdateAndRelaunch spawns a detached Windows helper script that runs the Inno Setup
+// installer silently after OpenGameHUB exits and then relaunches the app.
+func LaunchSilentUpdateAndRelaunch(installerPath, relaunchExePath string) error {
+	dir := filepath.Dir(installerPath)
+	scriptPath := filepath.Join(dir, "apply-update.cmd")
+	script := fmt.Sprintf("@echo off\r\nping 127.0.0.1 -n 3 > nul\r\n\"%s\" /SILENT /NORESTART /CLOSEAPPLICATIONS\r\nif exist \"%s\" start \"\" \"%s\"\r\ndel \"%%~f0\"\r\n",
+		installerPath, relaunchExePath, relaunchExePath)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		return err
+	}
+	cmd := exec.Command("cmd.exe", "/C", "start", "", "/B", scriptPath)
+	return cmd.Start()
 }

@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
 	"github.com/Davidjc13/OpenGameHUB/internal/library"
+	"github.com/Davidjc13/OpenGameHUB/internal/logging"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 	"github.com/Davidjc13/OpenGameHUB/internal/updates"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
@@ -1636,14 +1639,47 @@ func (a *App) checkUpdatesInBackground(w *app.Window, currentVersion string) {
 }
 
 func (a *App) installUpdateAsync(w *app.Window, rel updates.ReleaseInfo) {
-	// Opens release download page / runs verified installer when invoked
-	_ = winapi.ShellExecuteOpen(rel.HTMLURL)
 	a.mu.Lock()
-	a.updateInstalling = false
-	a.updateBannerOpen = false
-	a.statusMsg = "Opened release " + rel.TagName
+	a.statusMsg = "Downloading update " + rel.TagName + "..."
 	a.mu.Unlock()
 	w.Invalidate()
+
+	logging.Infof("downloading update %s (%s)", rel.TagName, rel.AssetName)
+	destDir := filepath.Join(os.TempDir(), "OpenGameHUB", "updates")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	installerPath, err := updates.DownloadAndVerifyInstaller(ctx, nil, rel, destDir)
+	cancel()
+
+	if err != nil {
+		if errors.Is(err, updates.ErrNoChecksum) {
+			logging.Warnf("update %s has no sha256 asset; opening release page", rel.TagName)
+		} else {
+			logging.Errorf("update download/verify failed for %s: %v", rel.TagName, err)
+		}
+		_ = winapi.ShellExecuteOpen(rel.HTMLURL)
+		a.mu.Lock()
+		a.updateInstalling = false
+		a.updateBannerOpen = false
+		a.statusMsg = "Opened release " + rel.TagName
+		a.mu.Unlock()
+		w.Invalidate()
+		return
+	}
+
+	exePath, _ := os.Executable()
+	if err := updates.LaunchSilentUpdateAndRelaunch(installerPath, exePath); err != nil {
+		logging.Errorf("failed to launch silent updater: %v", err)
+		_ = winapi.ShellExecuteOpen(rel.HTMLURL)
+		a.mu.Lock()
+		a.updateInstalling = false
+		a.statusMsg = "Update launch failed: " + err.Error()
+		a.mu.Unlock()
+		w.Invalidate()
+		return
+	}
+
+	logging.Infof("verified update %s; closing app to apply", rel.TagName)
+	w.Perform(system.ActionClose)
 }
 
 func sortLabel(opt domain.SortOption) string {
