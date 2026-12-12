@@ -2,6 +2,9 @@ package library
 
 import (
 	"context"
+	"net/http"
+	"os"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/ubisoft"
 	"github.com/Davidjc13/OpenGameHUB/internal/providers/xbox"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
+	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
 // Service orchestrates cached library reads, all 9 platform providers (native Go + ephemeral C# bridge),
@@ -284,26 +288,33 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 			return nil, stats, err
 		}
 	}
-	s.DB.ReleaseUnusedMemory()
-	debug.FreeOSMemory()
 
-	// Preserve transient CatalogCoverUrl onto reloaded DB entries so cover enrichment can download them immediately
-	coverURLByID := make(map[string]string, len(merged))
+	// Preserve transient CatalogCoverUrl ONLY for games still missing a cached cover on disk
+	coverURLByID := make(map[string]string)
 	for _, g := range merged {
-		if g.CatalogCoverUrl != "" {
+		if g.CoverPath == "" && g.CatalogCoverUrl != "" {
 			coverURLByID[g.Id] = g.CatalogCoverUrl
 		}
 	}
+	merged = nil
+	scanned = nil
+	existing = nil
+	ownedSteam = nil
 
 	finalGames, err := s.DB.GetAllGames()
 	if err != nil {
 		return nil, stats, err
 	}
 	for i := range finalGames {
-		if u, ok := coverURLByID[finalGames[i].Id]; ok {
-			finalGames[i].CatalogCoverUrl = u
+		if finalGames[i].CoverPath == "" {
+			if u, ok := coverURLByID[finalGames[i].Id]; ok {
+				finalGames[i].CatalogCoverUrl = u
+			}
 		}
 	}
+	coverURLByID = nil
+
+	s.ReleasePostSyncMemory()
 
 	stats.TotalGames = len(finalGames)
 	for _, g := range finalGames {
@@ -315,4 +326,29 @@ func (s *Service) RefreshLibrary(ctx context.Context) ([]domain.UnifiedGame, Ref
 	}
 	stats.Duration = time.Since(started)
 	return finalGames, stats, nil
+}
+
+// ReleasePostSyncMemory closes idle HTTP/TLS pools, shrinks SQLite page cache,
+// forces Go GC + OS memory return, and trims the Windows working set.
+func (s *Service) ReleasePostSyncMemory() {
+	if s.XboxCloud != nil && s.XboxCloud.HTTP != nil {
+		s.XboxCloud.HTTP.CloseIdleConnections()
+	}
+	if s.Metadata != nil && s.Metadata.HTTP != nil {
+		s.Metadata.HTTP.CloseIdleConnections()
+	}
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+	if s.DB != nil {
+		s.DB.ReleaseUnusedMemory()
+	}
+	if os.Getenv("OPENGAMEHUB_NO_POST_SYNC_IDLE") == "1" {
+		return
+	}
+	runtime.GC()
+	debug.FreeOSMemory()
+	if os.Getenv("OPENGAMEHUB_NO_POST_SYNC_TRIM") != "1" {
+		winapi.TrimWorkingSet()
+	}
 }

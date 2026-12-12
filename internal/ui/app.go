@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"runtime/debug"
 	"sync"
 	"time"
 
@@ -49,10 +48,9 @@ var (
 )
 
 type App struct {
-	svc        *library.Service
-	theme      *material.Theme
-	coverCache *covers.LRUCache
-	decodeSem  chan struct{}
+	svc       *library.Service
+	theme     *material.Theme
+	decodeSem chan struct{}
 
 	mu         sync.Mutex
 	allGames   []domain.UnifiedGame
@@ -107,9 +105,8 @@ func NewApp(svc *library.Service) *App {
 	a := &App{
 		svc:        svc,
 		theme:      th,
-		coverCache: covers.NewLRUCache(maxCachedCover),
 		decodeSem:  make(chan struct{}, 2), // max 2 concurrent cover decoders
-		imageOps:   make(map[string]paint.ImageOp, maxCachedCover),
+		imageOps:   make(map[string]paint.ImageOp, pageSize),
 		loadingImg: make(map[string]bool),
 		failedImg:  make(map[string]bool),
 		viewKind:   domain.ViewAllGames,
@@ -150,7 +147,7 @@ func (a *App) Run(opts RunOptions) error {
 
 	if opts.ShowMetrics || opts.BenchSeconds > 0 {
 		go func() {
-			ticker := time.NewTicker(1 * time.Second)
+			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
@@ -170,12 +167,12 @@ func (a *App) Run(opts RunOptions) error {
 	if opts.BenchSeconds > 0 {
 		go func() {
 			time.Sleep(time.Duration(opts.BenchSeconds) * time.Second)
-			debug.FreeOSMemory()
+			a.svc.ReleasePostSyncMemory()
 			time.Sleep(250 * time.Millisecond)
 			snap := winapi.CaptureMemorySnapshot()
 			a.mu.Lock()
 			total := len(a.allGames)
-			loadedCovers := a.coverCache.Len()
+			loadedCovers := len(a.imageOps)
 			a.mu.Unlock()
 			fmt.Printf("BENCH_RESULT games=%d loaded_covers=%d private_mb=%.1f working_set_mb=%.1f go_heap_mb=%.1f gc=%d goroutines=%d\n",
 				total,
@@ -380,7 +377,6 @@ func (a *App) pruneCoverOpsLocked() {
 			delete(a.imageOps, id)
 		}
 	}
-	a.coverCache.Clear()
 }
 
 func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.ImageOp, bool) {
@@ -420,12 +416,14 @@ func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.I
 			for i := range a.allGames {
 				if a.allGames[i].Id == g.Id {
 					a.allGames[i].CoverPath = coverPath
+					a.allGames[i].CatalogCoverUrl = ""
 					break
 				}
 			}
 			for i := range a.filtered {
 				if a.filtered[i].Id == g.Id {
 					a.filtered[i].CoverPath = coverPath
+					a.filtered[i].CatalogCoverUrl = ""
 					break
 				}
 			}
@@ -441,9 +439,8 @@ func (a *App) ensureCoverLoaded(game domain.UnifiedGame, w *app.Window) (paint.I
 		remaining := len(a.loadingImg)
 		a.mu.Unlock()
 
-		a.coverCache.Put(g.Id, img)
 		if remaining == 0 {
-			debug.FreeOSMemory()
+			a.svc.ReleasePostSyncMemory()
 		}
 		w.Invalidate()
 	}(game)
@@ -565,6 +562,7 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window) layout.Dimensions {
 		gc := *g
 		selGame = &gc
 	}
+	loadedCovers := len(a.imageOps)
 	a.mu.Unlock()
 
 	return layout.UniformInset(unit.Dp(14)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -605,12 +603,12 @@ func (a *App) layoutMain(gtx layout.Context, w *app.Window) layout.Dimensions {
 
 			// Live memory metrics strip
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				txt := fmt.Sprintf("RAM Private: %.1f MB  |  WS: %.1f MB  |  Go Heap: %.1f MB  |  Covers LRU: %d/%d  |  %s",
+				txt := fmt.Sprintf("RAM Private: %.1f MB  |  WS: %.1f MB  |  Go Heap: %.1f MB  |  Covers: %d/%d  |  %s",
 					float64(mem.PrivateBytes)/(1024*1024),
 					float64(mem.WorkingSetBytes)/(1024*1024),
 					float64(mem.GoHeapAllocBytes)/(1024*1024),
-					a.coverCache.Len(),
-					maxCachedCover,
+					loadedCovers,
+					pageSize,
 					statusMsg,
 				)
 				lbl := material.Caption(a.theme, txt)

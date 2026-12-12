@@ -217,6 +217,7 @@ func FetchOwnedGames(ctx context.Context, apiKey, steamID string) ([]OwnedGame, 
 		return nil, err
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

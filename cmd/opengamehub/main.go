@@ -17,8 +17,8 @@ import (
 
 func main() {
 	// Aggressive low-memory profile for desktop launcher
-	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(64 << 20)
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(32 << 20)
 
 	dbPath := flag.String("db", "", "Path to library.db")
 	bridgePath := flag.String("bridge", "", "Optional path to ogh-bridge.exe")
