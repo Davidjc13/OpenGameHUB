@@ -175,12 +175,17 @@ func GetLatestRelease(ctx context.Context, client *http.Client) (*ReleaseInfo, e
 				installerURL = a.BrowserDownloadURL
 				installerName = a.Name
 				installerSize = a.Size
-			} else if strings.HasSuffix(strings.ToLower(a.Name), ".sha256") {
-				checksumURL = a.BrowserDownloadURL
 			}
 		}
 		if installerURL == "" {
 			continue
+		}
+		// Only accept the checksum published for this exact installer
+		// (e.g. OpenGameHUB-Setup-1.0.0.exe.sha256), never an unrelated .sha256 asset.
+		for _, a := range rel.Assets {
+			if strings.EqualFold(a.Name, installerName+".sha256") {
+				checksumURL = a.BrowserDownloadURL
+			}
 		}
 		cand := &ReleaseInfo{
 			TagName:             rel.TagName,
@@ -234,92 +239,40 @@ func isAllowedUpdateHost(rawURL string) bool {
 	return false
 }
 
+// MaxInstallerBytes is the hard cap on a downloaded installer, whatever the release metadata says.
+const MaxInstallerBytes int64 = 512 << 20
+
+// maxUpdateRedirects bounds the redirect chain followed for update downloads.
+const maxUpdateRedirects = 10
+
+// withUpdateRedirectPolicy returns a shallow copy of client whose redirects are only
+// followed to HTTPS hosts on the update allowlist.
+func withUpdateRedirectPolicy(client *http.Client) *http.Client {
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxUpdateRedirects {
+			return fmt.Errorf("too many update download redirects")
+		}
+		if !isAllowedUpdateHost(req.URL.String()) {
+			return fmt.Errorf("refusing update redirect to untrusted host %q", req.URL.Hostname())
+		}
+		return nil
+	}
+	return &c
+}
+
+// installerSizeLimit returns the maximum number of bytes accepted for rel's installer.
+func installerSizeLimit(rel ReleaseInfo) int64 {
+	if rel.AssetSizeBytes > 0 && rel.AssetSizeBytes < MaxInstallerBytes {
+		return rel.AssetSizeBytes
+	}
+	return MaxInstallerBytes
+}
+
 // DownloadAndVerifyInstaller downloads the .sha256 digest and installer binary into destDir,
 // verifies SHA-256 integrity, and returns the verified installer path.
 func DownloadAndVerifyInstaller(ctx context.Context, client *http.Client, rel ReleaseInfo, destDir string) (string, error) {
-	if strings.TrimSpace(rel.ChecksumDownloadURL) == "" {
-		return "", ErrNoChecksum
-	}
-	if !isAllowedUpdateHost(rel.DownloadURL) || !isAllowedUpdateHost(rel.ChecksumDownloadURL) {
-		return "", fmt.Errorf("refusing untrusted update download host")
-	}
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
-	}
-
-	// 1. Fetch expected SHA-256 digest
-	csReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.ChecksumDownloadURL, nil)
-	if err != nil {
-		return "", err
-	}
-	csReq.Header.Set("User-Agent", "OpenGameHUB/1.0")
-	csResp, err := client.Do(csReq)
-	if err != nil {
-		return "", err
-	}
-	csBody, csErr := io.ReadAll(io.LimitReader(csResp.Body, 4096))
-	_ = csResp.Body.Close()
-	if csErr != nil {
-		return "", csErr
-	}
-	if csResp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("checksum HTTP %d", csResp.StatusCode)
-	}
-	expectedHash, err := ParseSHA256Text(string(csBody))
-	if err != nil {
-		return "", err
-	}
-
-	// 2. Download installer binary to temp file
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return "", err
-	}
-	assetName := filepath.Base(rel.AssetName)
-	if assetName == "" || assetName == "." || assetName == string(filepath.Separator) {
-		assetName = "OpenGameHUB-Setup.exe"
-	}
-	finalPath := filepath.Join(destDir, assetName)
-	tmpPath := finalPath + ".tmp"
-
-	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.DownloadURL, nil)
-	if err != nil {
-		return "", err
-	}
-	dlReq.Header.Set("User-Agent", "OpenGameHUB/1.0")
-	dlResp, err := client.Do(dlReq)
-	if err != nil {
-		return "", err
-	}
-	defer dlResp.Body.Close()
-	if dlResp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("installer HTTP %d", dlResp.StatusCode)
-	}
-
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return "", err
-	}
-	_, copyErr := io.Copy(out, dlResp.Body)
-	closeErr := out.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(tmpPath)
-		if copyErr != nil {
-			return "", copyErr
-		}
-		return "", closeErr
-	}
-
-	// 3. Verify SHA-256 before moving into place
-	if err := VerifyFileSHA256(tmpPath, expectedHash); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	_ = os.Remove(finalPath)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	return finalPath, nil
+	return downloadAndVerifyWithProgress(ctx, client, rel, destDir, nil)
 }
 
 // LaunchSilentUpdateAndRelaunch spawns a detached Windows helper script that runs the Inno Setup

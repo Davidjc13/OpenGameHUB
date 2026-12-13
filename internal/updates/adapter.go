@@ -140,6 +140,7 @@ func downloadAndVerifyWithProgress(
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Minute}
 	}
+	client = withUpdateRedirectPolicy(client)
 
 	// 1. Fetch expected SHA-256 digest
 	csReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.ChecksumDownloadURL, nil)
@@ -188,6 +189,14 @@ func downloadAndVerifyWithProgress(
 	if dlResp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("installer HTTP %d", dlResp.StatusCode)
 	}
+	if dlResp.Request != nil && dlResp.Request.URL != nil && !isAllowedUpdateHost(dlResp.Request.URL.String()) {
+		return "", fmt.Errorf("refusing installer served from untrusted host %q", dlResp.Request.URL.Hostname())
+	}
+
+	limit := installerSizeLimit(rel)
+	if dlResp.ContentLength > limit {
+		return "", fmt.Errorf("installer is %d bytes, larger than the %d byte limit", dlResp.ContentLength, limit)
+	}
 
 	total := dlResp.ContentLength
 	if total <= 0 {
@@ -198,12 +207,15 @@ func downloadAndVerifyWithProgress(
 	if err != nil {
 		return "", err
 	}
-	var src io.Reader = dlResp.Body
+	var src io.Reader = io.LimitReader(dlResp.Body, limit+1)
 	if onProgress != nil {
-		src = &progressReader{r: dlResp.Body, total: total, onProgress: onProgress}
+		src = &progressReader{r: src, total: total, onProgress: onProgress}
 	}
-	_, copyErr := io.Copy(out, src)
+	written, copyErr := io.Copy(out, src)
 	closeErr := out.Close()
+	if copyErr == nil && written > limit {
+		copyErr = fmt.Errorf("installer exceeds the %d byte limit", limit)
+	}
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
 		if copyErr != nil {
