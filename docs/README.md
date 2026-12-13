@@ -25,6 +25,7 @@ Transparent technical documentation: what each layer does, where data comes from
 | [auth-browser-security.md](auth-browser-security.md) | Pure-Go ephemeral WebView2 OAuth host (`ogh-auth.exe`): threat model & controls |
 | [storage-and-settings.md](storage-and-settings.md) | Disk paths, `settings.json`, DPAPI secrets, and portable preferences transfer |
 | [app-updater.md](app-updater.md) | GitHub Releases updater, SHA-256 verification, silent Inno Setup, and CI signing |
+| [migration-from-csharp.md](migration-from-csharp.md) | In-app update from the legacy C# build to the Go build: flow, supported versions, tests, release candidates |
 | [windows-specific.md](windows-specific.md) | Pure-Go Win32/COM/DPAPI/XInput/CoreAudio bindings, Registry, and Inno Setup 6 |
 | [developer-mode.md](developer-mode.md) | `OPENGAMEHUB_DEV=1` overlay, debug actions, and local reset |
 | [testing.md](testing.md) | Decoupled `tests/` black-box suite, AST architecture rules, coverage, and CI |
