@@ -96,7 +96,8 @@ func (u *UpdaterAdapter) CheckLatest(ctx context.Context, currentVersion string)
 	if err != nil || rel == nil {
 		return nil, err
 	}
-	if cur := strings.TrimSpace(currentVersion); cur != "" && CompareVersions(rel.TagName, cur) <= 0 {
+	// Like the C# app, a dev build ("dev" or empty) is always offered the latest release.
+	if cur := strings.TrimSpace(currentVersion); cur != "" && !strings.EqualFold(cur, "dev") && CompareVersions(rel.TagName, cur) <= 0 {
 		return nil, nil
 	}
 	return toApplicationRelease(rel), nil
