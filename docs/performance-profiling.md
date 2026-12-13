@@ -1,200 +1,137 @@
 # Performance and resource profiling
 
-OpenGameHUB does not ship a full CPU profiler. RAM and CPU are controlled mainly around **cover bitmaps**, **native/GPU buffers**, and **library scanning** (see [metadata-and-covers.md](metadata-and-covers.md)). In **developer mode**, the main window shows a live metrics overlay (working set, private memory, managed heap, loaded cover count).
+OpenGameHUB is engineered to stay lightweight while running alongside PC games. RAM and CPU are controlled around **Go GC bounds**, **SQLite page cache limits**, **Gio font & texture caching**, **cover decode concurrency**, **adaptive gamepad polling**, and **post-sync working-set trimming** (see [metadata-and-covers.md](metadata-and-covers.md)).
 
-The managed heap is typically tens of megabytes. Working set and private bytes are often much higher: Skia/GPU, the CLR, and optional WebView2 child processes — not the `GameItemViewModel` list.
+**Judge real-world footprint using Working Set, Private Bytes, and Go Heap together** in a normal idle session — note that Windows Direct3D 11 GPU driver reservations appear in Private Bytes even when Go heap and Working Set are in the low single-digit megabytes.
 
-**Judge success by private bytes / working set in a normal library session**, not by managed heap alone.
+## Built-in low-memory profile
 
-## Target: under 200 MB (private bytes, idle)
+| Subsystem | Configuration | File |
+|-----------|---------------|------|
+| Go GC | `debug.SetGCPercent(25)` + `debug.SetMemoryLimit(32 << 20)` (32 MiB) | `cmd/opengamehub/main.go` |
+| SQLite (`modernc.org/sqlite`) | Single connection (`SetMaxOpenConns(1)`), `PRAGMA cache_size = -2000` (~2 MiB), `PRAGMA temp_store = FILE`, `PRAGMA shrink_memory` | `internal/storage/database.go` |
+| Gio fonts | `text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))` — avoids loading multi-MB Windows system fonts | `internal/ui/app.go` |
+| Cover decoding | Max **2** concurrent decoders (`decodeSem`), cached `paint.ImageOp`, LRU pruning (`pruneCoverOpsLocked`), 600×900 JPEG normalization | `internal/ui/cover_loader.go`, `internal/covers/downloader.go` |
+| XInput gamepad | Foreground-only adaptive polling: **33 ms** interactive / **400 ms** idle | `internal/input/gamepad.go` |
+| OAuth WebView2 | Isolated ephemeral child process (`tools/auth/ogh-auth.exe`) — **0 MB resident** after sign-in | `cmd/ogh-auth/`, `internal/auth/` |
 
-Use the dev overlay **Private memory** after the library is idle (no F5 in progress, no WebView2 login). Compare like with like on the same PC.
+### Measured baseline (real 530+ game library)
 
-| Configuration | Typical private bytes (order of magnitude) | Notes |
-|---------------|--------------------------------------------|-------|
-| `dotnet run` Debug, GPU, auto refresh on startup | 220–280 MB | Dev overlay + Avalonia dev tools |
-| Release, GPU, cache loaded, **Refresh library on startup** off | 170–220 MB | Settings → uncheck refresh on startup; F5 when you need sync |
-| Release + `OPENGAMEHUB_RENDER_SOFTWARE=1` | Often lower GPU heap | More CPU when scrolling |
-| Release + `OPENGAMEHUB_LOW_MEMORY=1` (or software render) | Uses `RedirectionSurface` only | Skips WinUI/DirectComposition buffers |
-| `tools/Diag` Release after full scan (no UI) | Working set ~280–310 MB on a large library | Scan peak, not idle UI |
+| Scenario | Working Set | Go Heap Alloc | Goroutines | Notes |
+|----------|-------------|---------------|------------|-------|
+| Headless 9-provider full scan (`cmd/ogh-diag -scan`) | ~5.5 MB | ~1.2 MB | — | ~5.7 s total across all 9 storefronts |
+| Desktop UI idle (`-bench-seconds 5`) | ~3.3–5.6 MB | ~11.5–12.5 MB | 6–7 | Single ~18.7 MB `OpenGameHUB.exe` |
+| Console Mode (`-console -bench-seconds 5`) | ~3.2–4.2 MB | ~10.2–12.5 MB | 7–8 | 6–8 carousel covers resident |
 
-Example Release Diag (800 games, one dev machine): working set 25 → 290 MB during scan; managed heap ~63 MB at end.
+Compare **before and after changes on the same machine** rather than treating numbers from a different library as fixed contracts.
 
-Recommended stack to try for &lt;200 MB:
+## Built-in CLI benchmarks & Go `pprof`
+
+`cmd/opengamehub` includes built-in benchmark and heap-profile flags:
 
 ```powershell
-$env:OPENGAMEHUB_RENDER_SOFTWARE = "1"
-$env:OPENGAMEHUB_LOW_MEMORY = "1"
-dotnet run -c Release --project OpenGameHUB.csproj
+# Desktop mode 5-second idle benchmark + Go heap profile
+go run ./cmd/opengamehub -bench-seconds 5 -memprofile heap.prof
+
+# Desktop -> Console Mode -> Desktop round-trip benchmark
+go run ./cmd/opengamehub -bench-seconds 5 -bench-console-toggle -memprofile heap-toggle.prof
+
+# Direct Console Mode benchmark
+go run ./cmd/opengamehub -console -bench-seconds 5
 ```
 
-Then disable **Refresh library on startup** in Settings, restart, wait idle, read overlay.
+On exit, the app runs `ReleasePostSyncMemory()` and prints a single machine-readable line:
 
-## Developer overlay
+```text
+BENCH_RESULT games=532 loaded_covers=8 private_mb=... working_set_mb=4.2 go_heap_mb=12.5 gc=... goroutines=7
+```
 
-Active when:
+Inspect a captured heap profile with Go's standard `pprof`:
 
-- Debug builds (`DevModeService.IsEnabled`), or
-- Release with `OPENGAMEHUB_DEV=1`
+```powershell
+go tool pprof -top heap.prof
+go tool pprof -http=:8080 heap.prof
+```
+
+## Developer overlay (`OPENGAMEHUB_DEV=1`)
+
+Activate the live metrics overlay (updated every 2 seconds via `winapi.CaptureMemorySnapshot` -> `GetProcessMemoryInfo` + `runtime.ReadMemStats`):
 
 ```powershell
 $env:OPENGAMEHUB_DEV = "1"
-dotnet run --project OpenGameHUB.csproj
+go run ./cmd/opengamehub
 ```
 
-The overlay updates every second and reads `AppResourceMonitor` plus library state from `MainWindowLibraryViewModel`. Compare **Private memory** vs **Managed heap** on the overlay.
+The overlay is also enabled automatically whenever `-bench-seconds > 0`. It displays Working Set, Private Bytes, Go Heap Alloc, GC count, goroutines, and loaded cover count.
 
-## Measure with VMMap (Sysinternals)
+## Headless scan & parity CLI (`cmd/ogh-diag`)
 
-Use [VMMap](https://learn.microsoft.com/en-us/sysinternals/downloads/vmmap) on `OpenGameHUB.exe` after the library is idle. Record:
-
-| Region | What it usually means |
-|--------|------------------------|
-| Managed Heap | CLR objects and bitmaps that are still rooted |
-| Image | Loaded DLLs / ReadyToRun images |
-| Mapped File | Memory-mapped files |
-| Heap (private) | Native heaps (Skia, GPU driver, Win32) |
-| Stack | Thread stacks (high thread count adds up) |
-
-### Scenarios (same machine, same library)
-
-1. **Normal library** — grid or list, no console mode, no login dialog. This is the baseline for native-memory work.
-2. **Embedded login** — Settings → connect Steam/Epic/Xbox (WebView2 open). Note **child** `msedgewebview2.exe` processes in Task Manager → Details. Task Manager often rolls those into the parent app.
-3. **Console mode** — hero backdrop visible (low-res scaled cover, no live blur). Compare private bytes with scenario 1.
-4. Overlay: **Private memory** vs **Managed heap** (and Gen0 collections) in each scenario.
-
-Repeat after code changes. Do not treat a single Diag run as a contract.
-
-## External tools (.NET)
-
-### Live counters
-
-With the app running, note the process id (`Get-Process OpenGameHUB`):
+Measure 9-provider library scanning, cover enrichment, and memory without launching the Gio UI:
 
 ```powershell
-dotnet-counters monitor --process-id <PID> --counters System.Runtime[working-set,gc-heap-size,gen-0-gc-count,threadpool-thread-count,cpu-usage]
+# Cached SQLite read baseline
+go run ./cmd/ogh-diag
+
+# Full 9-provider native Go scan
+go run ./cmd/ogh-diag -scan
+
+# Shadow-scan into a temporary DB and compare exact ID parity against a reference library.db
+go run ./cmd/ogh-diag -diff "$env:LOCALAPPDATA\OpenGameHUB\library.db"
+
+# Scan and download up to 20 missing covers (-1 for all)
+go run ./cmd/ogh-diag -scan -enrich-covers 20
 ```
 
-Repeat while:
+Example output shape:
 
-1. Cold start with SQLite cache
-2. Full library refresh (F5)
-3. Paging quickly through the grid
-4. Changing **Cover quality** (Settings): Low → High → None
-5. Console mode (gamepad navigation)
-
-### CPU sampling
-
-```powershell
-dotnet-trace collect --process-id <PID> --profile cpu-sampling --duration 00:00:30
+```text
+Mode: FULL SCAN (all 9 providers, 100% native Go)
+Total: 532 (28 installed, 504 cloud) in 5.66s
+Covers: 531 cached on disk, 531 with cover or catalog URL
+Working set:   5.1 MB -> 5.7 MB
+Private bytes: 4.2 MB -> 6.8 MB
+Go heap alloc: 0.6 MB -> 1.2 MB (GCs=18, goroutines=4)
 ```
 
-Inspect stacks for `CoverImageLoader`, `Bitmap.DecodeToWidth`, `ScanAllGames`, and cloud provider I/O.
+## Measuring with VMMap & verifying WebView2 cleanup
 
-### Visual Studio
+Use [VMMap](https://learn.microsoft.com/en-us/sysinternals/downloads/vmmap) on `OpenGameHUB.exe` while idle to separate Go heap, mapped files, image pages, and Direct3D 11 GPU driver private allocations.
 
-Use **Diagnostic Tools** while debugging: memory snapshots before/after refresh or cover quality changes; CPU while scrolling or paging.
+For interactive OAuth sign-in (`tools/auth/ogh-auth.exe` + `msedgewebview2.exe`):
 
-## Software vs GPU rendering (A/B)
-
-Default on Windows is ANGLE (`Win32RenderingMode.AngleEgl`) with software fallback. GPU drivers can add private memory; software rendering can lower that and raise CPU during scroll.
-
-```powershell
-$env:OPENGAMEHUB_RENDER_SOFTWARE = "1"
-dotnet run --project OpenGameHUB.csproj
-```
-
-Configured in `Program.cs` via `Win32PlatformOptions.RenderingMode`. Compare VMMap / overlay private bytes for scenario 1 with and without the variable.
-
-`OPENGAMEHUB_LOW_MEMORY=1` (or software rendering) also sets `CompositionMode` to `RedirectionSurface` only, avoiding WinUI/DirectComposition extra buffers.
-
-## Runtime and publish flags
-
-[`runtimeconfig.template.json`](../runtimeconfig.template.json) (copied into the output `.runtimeconfig.json`):
-
-| Property | Intent | Risk |
-|----------|--------|------|
-| `System.GC.Concurrent` = false | No background GC thread / extra reservation | Slightly longer GC pauses (usually fine for a launcher UI) |
-| `System.GC.ConserveMemory` = 8 | Compact more aggressively | Compare idle working set; watch GC pause feel |
-| `System.Globalization.UseNls` = true | Windows NLS instead of ICU | Check playtime dates (`ToString("d")`) in en-US and es-ES |
-
-Release publish also sets `PublishReadyToRun` (less JIT / code memory at startup, larger on disk). **Do not enable `PublishTrimmed`** without a smoke pass per provider (Dapper, protobuf-net, and YamlDotNet use reflection).
-
-After changing these, re-run VMMap scenario 1.
-
-## WebView2 child processes
-
-Embedded login uses WebView2 (`msedgewebview2.exe`) **outside** the OpenGameHUB process. Task Manager may group them under the app.
-
-Checklist:
-
-1. Note `msedgewebview2.exe` count **before** opening Settings login.
-2. Open embedded sign-in, complete or cancel, close the dialog.
-3. Confirm the extra WebView2 processes exit (Task Manager → Details). A leftover process is a leak in `WebView2Host.Dispose` / auth dialog lifetime, not library covers.
-4. If you measured ~250 MB **with the login browser open**, a large share is not OpenGameHUB’s managed heap.
-
-## Headless scan baseline (`tools/Diag`)
-
-Console refresh timing and process memory (no UI):
-
-```powershell
-dotnet run --project tools/Diag/Diag.csproj
-```
-
-Example output shape (values depend on your library and launchers):
-
-```
-Total: <N> in <seconds>s
-Working set: <MB> -> <MB>
-Managed heap: <MB> -> <MB>
-```
-
-### Baseline workflow
-
-Run `tools/Diag` on your Windows PC (requires GameLib launcher plugins and an existing `%LocalAppData%\OpenGameHUB\library.db` for meaningful timings). Record the printed **Working set** and **Managed heap** lines plus total seconds. Compare **before/after a code change** on the same machine rather than against fixed numbers.
-
-The dev overlay, VMMap, and `dotnet-counters` complement Diag for UI-heavy scenarios (paging, cover quality, GPU) that Diag does not exercise.
-
-Example `tools/Diag` run (800 games, full launcher sync, one dev machine — not a fixed benchmark):
-
-```
-Total: 800 in 20.2s
-Working set: 24.3 MB -> 305.4 MB
-Managed heap: 0.8 MB -> 59.2 MB
-```
-
-## Logs
-
-`AppDiagnostics` writes errors to `%LocalAppData%\OpenGameHUB\logs\app.log`. Logs do not include RAM counters but help explain background CPU/network during cover enrichment.
+1. Note `msedgewebview2.exe` process count in Task Manager -> Details **before** clicking Sign in.
+2. Complete or cancel sign-in in the ephemeral auth window.
+3. Confirm `ogh-auth.exe` and its child `msedgewebview2.exe` processes exit completely and `%LocalAppData%\OpenGameHUB\AuthProfile\{session}` is deleted.
 
 ## Post-sync memory release
 
-After a full library refresh (F5), the app tries to return to a **cold-start-without-sync** footprint:
+At the end of every library refresh (`LibraryUseCase.ReleasePostSyncMemory` in `internal/application/library_usecase.go`):
 
-1. **When sync finishes** — UI reloads from SQLite (`LoadCachedGames` path, new view models); Steam/Xbox scan caches are cleared.
-2. **When background cover enrichment finishes** (or immediately if cover quality is None) — reload from SQLite again, drop Epic in-memory index, `PRAGMA shrink_memory`, full GC compact, and **working-set trim** (default).
+1. Closes idle HTTP/TLS connections across all `IdleConnectionCloser` ports (Epic, Xbox, Steam Store, `http.DefaultTransport`, `MetadataService`).
+2. Calls `GameRepository.ReleaseUnusedMemory()` (`PRAGMA shrink_memory;`).
+3. Runs `runtime.GC()` + `debug.FreeOSMemory()` to return unused Go spans to Windows.
+4. Calls `MemoryMonitor.TrimWorkingSet()` (`SetProcessWorkingSetSize(hProc, -1, -1)`).
 
-Opt out:
+Opt-out environment variables for diagnostics:
 
 ```powershell
-$env:OPENGAMEHUB_NO_POST_SYNC_IDLE = "1"   # skip GC + trim entirely
-$env:OPENGAMEHUB_NO_POST_SYNC_TRIM = "1"   # GC/compact only, no SetProcessWorkingSetSize
+$env:OPENGAMEHUB_NO_POST_SYNC_IDLE = "1"   # skip GC, FreeOSMemory, and working-set trim
+$env:OPENGAMEHUB_NO_POST_SYNC_TRIM = "1"   # run GC + FreeOSMemory only; skip SetProcessWorkingSetSize
 ```
 
-Trim can make the next scroll slightly slower while pages fault back in. Private bytes in the overlay may still exceed Task Manager — that is normal.
+## Diagnostic logs
+
+Rotating, secret-sanitized diagnostic logs are written to `%LocalAppData%\OpenGameHUB\logs\app.log` (`internal/logging/log.go`). They record startup, refresh timings, provider warnings, update downloads, and crash panics without leaking API keys or OAuth tokens.
 
 ## Related code
 
 | File | Role |
 |------|------|
-| `Infrastructure/AppResourceSnapshot.cs` | Process + GC snapshot |
-| `ViewModels/MainWindow/MainWindowDevMetricsViewModel.cs` | Dev overlay text |
-| `Services/Covers/CoverQualitySettings.cs` | RAM/CPU trade-offs per quality mode |
-| `ViewModels/MainWindow/MainWindowLibraryViewModel.cs` | Pagination, `ApplyVisibleCovers` |
-| `Services/Covers/CoverImageLoader.cs` | Decode throttle (2 concurrent), 512px fallback cap |
-| `Infrastructure/Input/XInputGamepadPoller.cs` | Idle 400 ms poll; 33 ms in console or with a pad |
-| `Program.cs` | `OPENGAMEHUB_RENDER_SOFTWARE`, `OPENGAMEHUB_LOW_MEMORY`, Win32 rendering/composition |
-| `runtimeconfig.template.json` | GC / NLS experiment flags |
-| Settings → **Refresh library on startup** | Skip full scan when local cache exists (F5 to sync) |
-| `GameLibraryService.ReleaseTransientSyncMemory` | Post-sync cloud catalog / Epic index cleanup |
-| `OPENGAMEHUB_NO_POST_SYNC_IDLE` / `NO_POST_SYNC_TRIM` | Disable post-sync idle baseline |
+| `cmd/opengamehub/main.go` | GC tuning (`SetGCPercent`, `SetMemoryLimit`), `-bench-*`, `-memprofile` |
+| `cmd/ogh-diag/main.go` | Headless 9-provider scan, memory & `-diff` parity benchmark CLI |
+| `internal/application/library_usecase.go` | `RefreshLibrary` and `ReleasePostSyncMemory` |
+| `internal/winapi/memory_windows.go` | `CaptureMemorySnapshot` (`GetProcessMemoryInfo`) and `TrimWorkingSet` |
+| `internal/storage/database.go` | SQLite single-connection pool, 2 MiB cache cap, `PRAGMA shrink_memory` |
+| `internal/ui/app.go` | `text.NoSystemFonts()`, 2-second dev metrics ticker, benchmark harness |
+| `internal/ui/cover_loader.go` | 2-decoder semaphore (`decodeSem`) and page-scoped `paint.ImageOp` pruning |
+| `internal/input/gamepad.go` | Foreground-only 33 ms / 400 ms adaptive XInput polling |

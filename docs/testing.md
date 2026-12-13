@@ -1,102 +1,103 @@
 # Testing
 
-OpenGameHUB uses **xUnit** for unit tests. The test project is `tests/OpenGameHUB.Tests/` and is part of `OpenGameHUB.sln`.
+OpenGameHUB uses a **100% decoupled black-box Go test suite** under `tests/`. All tests use standard Go `testing` (`package <name>_test`) and run with `CGO_ENABLED=0` — no launchers, no network calls, and no live GUI required.
+
+**Rule 5 (`clean_arch_test.go`)**: There must be **zero** `*_test.go` files inside `internal/`, `cmd/`, or `scripts/`. Every test belongs in `tests/`.
 
 ## Run locally
 
 From the repository root:
 
 ```powershell
-dotnet test OpenGameHUB.sln -c Release
+go test -count=1 ./tests/...
 ```
 
-### Lint (format + analyzers)
+### Run with coverage across `internal/`
 
 ```powershell
-dotnet format OpenGameHUB.sln --verify-no-changes
-dotnet build OpenGameHUB.sln -c Release
+$env:CGO_ENABLED = "0"
+New-Item -ItemType Directory -Force -Path ./coverage | Out-Null
+go test -count=1 -coverpkg=./internal/... -coverprofile=coverage/coverage.out ./tests/...
+go tool cover -func=coverage/coverage.out
+go tool cover -html=coverage/coverage.out -o ./coverage/coverage.html
 ```
 
-`Directory.Build.props` enables .NET analyzers and code style during build. `.editorconfig` defines formatting rules. To auto-fix style issues:
+Open `coverage/coverage.html` in a browser to inspect line-by-line coverage.
+
+### Formatting and static analysis
 
 ```powershell
-dotnet format OpenGameHUB.sln
+gofmt -l .
+go vet ./...
 ```
 
-### Coverage (unit-test scope, ≥70%)
-
-Coverage is measured on **logic covered by unit tests** — see `coverlet.runsettings` for the exact type list (Domain models, `Services/Games`, cover helpers, version comparer, selected provider parsers). UI, ViewModels, cloud orchestration, HTTP clients, and launcher I/O are out of scope.
+To auto-format Go files:
 
 ```powershell
-dotnet test OpenGameHUB.sln -c Release `
-  --settings coverlet.runsettings `
-  --collect:"XPlat Code Coverage" `
-  --results-directory ./coverage/raw
-
-dotnet tool install -g dotnet-reportgenerator-globaltool
-$cobertura = Get-ChildItem ./coverage/raw,./tests/OpenGameHUB.Tests/TestResults -Recurse -Filter coverage.cobertura.xml |
-  Sort-Object LastWriteTime -Descending | Select-Object -First 1
-reportgenerator `
-  -reports:$cobertura.FullName `
-  -targetdir:./coverage/report `
-  -reporttypes:TextSummary;HtmlInline_AzurePipelines
+gofmt -w .
 ```
 
-CI fails if line coverage on that scope drops below **70%** (`Threshold` in `coverlet.runsettings`).
+Run `gofmt -l .`, `go vet ./...`, and `go test -count=1 ./tests/...` before pushing — CI executes the exact same checks.
 
-Open `coverage/report/index.html` for the HTML report.
+## Test suite layout
 
-Or only the test project:
-
-```powershell
-dotnet test tests\OpenGameHUB.Tests\OpenGameHUB.Tests.csproj
+```text
+tests/
+├── architecture/
+│   └── clean_arch_test.go          AST enforcement of Clean Architecture & repo hygiene
+├── integration/
+│   └── library_pipeline_test.go    End-to-end LibraryUseCase + SQLite + covers + providers pipeline
+└── unit/
+    ├── application/                Library, Collection, CustomGame, Auth, Settings & Update use cases
+    ├── auth/                       OAuth URL allowlist policy, response capture, HostRunner adapter
+    ├── console/                    Region navigation, category catalog, On-Screen Keyboard
+    ├── covers/                     MetadataService (port-injected), SafeImageDownloader, cache
+    ├── domain/                     Merger, deduplication, Epic wrapper filter, grouping, sorting, custom games
+    ├── i18n/                       en.json / es.json loading, key parity, formatting
+    ├── input/                      Gamepad deadzone, repeat timing, hold-X Media Guide state machine
+    ├── launcher/                   LaunchSpec execution, process monitor, shortcut/program scanner
+    ├── logging/                    Rotating file logger, secret sanitization, LoggerAdapter
+    ├── media/                      Media controller, Spotify/CoreAudio state, MediaAdapter
+    ├── providers/                  All 9 storefront parsers, EA crypto, Epic/Xbox OAuth, Steam VDF, adapters
+    ├── storage/                    SQLite migrations, SyncScannedGames, collections, settings, DPAPI stores
+    ├── ui/                         Responsive layout metrics, grid/list sizing, slider, console view helpers
+    └── updates/                    Version comparison, SHA-256 verification, GitHub Releases updater adapter
 ```
 
-Run before pushing — CI executes the same suite on every push and pull request.
+## Architecture enforcement (`tests/architecture/clean_arch_test.go`)
 
-## What is covered today
+`clean_arch_test.go` parses Go AST imports across the repository and fails the build if any Clean Architecture or hygiene rule is violated:
 
-| Area | Tests |
-|------|-------|
-| `ReleaseVersionComparer` / `AppUpdateService` | Version ordering, installer checksum sidecar mapping and SHA-256 verify |
-| `GameLibraryMerger` / `GameSearchHelper` / `GameEntryFilter` | Merge, search, junk filtering |
-| `MetadataSearchHelper` / `CoverPathHelper` / `SafeImageValidator` | Covers and image validation |
-| `EaLogCatalogReader` / `SteamLocalLibraryReader` | Log and VDF parsers |
-| `EpicKeyImageHelper` / `XboxCatalogReader` / `RockstarCoverUrls` | Provider helpers |
-| `RiotCatalogReader` / `RiotLauncherClient` | Install args and product id resolution |
-| `AppSettings` / `LocalizationService` | Settings and i18n helpers |
-
-These are **fast, deterministic** tests — no launchers, network, or UI.
-
-## Accessing internal types
-
-Most test targets (`GameLibraryMerger`, `GameEntryFilter`, `ReleaseVersionComparer`, etc.) are `internal`. The main project grants access with:
-
-```xml
-<InternalsVisibleTo Include="OpenGameHUB.Tests" />
-```
-
-in `OpenGameHUB.csproj`.
+| Test | Enforced Rule |
+|------|---------------|
+| `TestRule1_DomainPurity` | `internal/domain` imports **only** Go standard library packages |
+| `TestRule2_ApplicationPurity` | `internal/application` imports **only** Go stdlib and `internal/domain` |
+| `TestRule3_CoversDecoupling` | `internal/covers` must **not** import `internal/providers/*` or `internal/storage` |
+| `TestRule4_UIPresentationBoundary` | `internal/ui` must **not** import `internal/storage`, `internal/providers/*`, `internal/covers`, `internal/winapi`, `internal/auth`, `internal/updates`, `internal/media`, `internal/logging`, `internal/library`, or `golang.org/x/sys/*` |
+| `TestRule5_ZeroCoupledTestFiles` | Zero `*_test.go` files inside `internal/`, `cmd/`, or `scripts/` |
+| `TestRule6_ZeroDotNetArtifacts` | Zero `.cs`, `.csx`, `.csproj`, `.sln`, `.axaml`, or `.resx` files anywhere in the repository |
 
 ## Adding tests
 
-1. Add a new `*Tests.cs` file under `tests/OpenGameHUB.Tests/`.
-2. Prefer testing **pure functions** (merge logic, parsers, comparers) over full `GameLibraryService` integration.
-3. Use `TestGames.Create()` helper for `UnifiedGame` fixtures.
-4. Run `dotnet test --settings coverlet.runsettings` before opening a PR.
-5. When adding a type to the coverage gate, list it in `coverlet.runsettings` `Include` and add tests first.
+1. Add new `*_test.go` files under the matching `tests/unit/<package>/` directory (or `tests/integration/` for multi-package flows).
+2. Always use an external black-box package name (e.g. `package application_test`, `package providers_test`) and test exported behavior through ports/interfaces.
+3. Keep unit tests deterministic: inject fakes/stubs, `t.TempDir()`, or `httptest.NewServer` instead of touching `%LocalAppData%`, real launchers, or external networks.
+4. For real-launcher diagnostics or live library parity diffs, use `cmd/ogh-diag` (`go run ./cmd/ogh-diag -scan` / `-diff`).
 
-Integration tests against real launchers belong in `tools/Diag` or `tools/LauncherDiag` — not in the unit test project.
+## CI pipeline (`.github/workflows/build-installer.yml`)
 
-## CI
+Every push, pull request, tag, and manual `workflow_dispatch` runs on `windows-2022`:
 
-`.github/workflows/build-installer.yml` job **CI** (single runner, steps in order):
-
-1. **Restore**
-2. **Lint** — `dotnet format --verify-no-changes`
-3. **Build** — analyzers run via `EnforceCodeStyleInBuild`
-4. **Test with coverage** — coverlet + ReportGenerator summary
-5. On **pull requests**, post/update a sticky comment with `Summary.txt`
-6. Upload `coverage-report` artifact (HTML + Cobertura)
-
-**Publish** (`needs: ci`, tags only) — installer, optional Authenticode signature, SHA-256 sidecar, GitHub Release.
+1. **`ci` job**:
+   - `gofmt -l .` (fails if any Go file is unformatted)
+   - `go vet ./...`
+   - `CGO_ENABLED=0 go test -count=1 -coverpkg=./internal/... -coverprofile=coverage/coverage.out ./tests/...`
+   - `go tool cover -func` (`summary.txt`) + `go tool cover -html` (`coverage.html`)
+   - On pull requests: posts/updates a sticky PR comment with `summary.txt` and uploads the `coverage-report` artifact
+   - Build verification: `.\publish-go.ps1 -AppVersion ci -OutputDir .\publish\win-x64` + `go build ... ./cmd/ogh-diag`
+2. **`installer-check` job** (non-tag pushes & PRs, `needs: ci`):
+   - Installs Inno Setup 6 via Chocolatey
+   - Runs `.\build-installer.ps1 -AppVersion ci -SkipWingetInstall -SkipSign`
+   - Verifies non-empty `dist/OpenGameHUB-Setup-ci.exe` and `.sha256`, uploads as CI artifact
+3. **`publish` job** (tags `alpha-*`, `beta-*`, `x.y.z` only, `needs: ci`):
+   - Publishes Go binaries, optionally Authenticode-signs `OpenGameHUB.exe` & `tools/auth/ogh-auth.exe`, compiles & optionally signs Inno Setup installer, writes `.sha256`, and attaches both files to the GitHub Release

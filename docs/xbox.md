@@ -1,6 +1,6 @@
 # Xbox PC / Game Pass
 
-OpenGameHUB supports **installed** Xbox / Game Pass titles (local Appx scan) and an optional **cloud library** when the user connects a Microsoft account (same approach as Playnite's Xbox plugin: Xbox Live title history API).
+OpenGameHUB supports **installed** Xbox / PC Game Pass games (pure-Go `.GamingRoot` + Windows GamingServices registry + `AppxManifest.xml` scanner) and an optional **PC Game Pass cloud catalog** when the user connects a Microsoft account. Everything runs natively in pure Go (`CGO_ENABLED=0`) with zero GameFinder or .NET dependencies.
 
 ---
 
@@ -8,189 +8,113 @@ OpenGameHUB supports **installed** Xbox / Game Pass titles (local Appx scan) and
 
 | File | Role |
 |------|------|
-| `Services/XboxGamePassScanner.cs` | Installed packages via GameFinder |
-| `Services/Xbox/XboxManifestReader.cs` | Appx manifest metadata + logos |
-| `Services/Xbox/XboxAccountClient.cs` | OAuth tokens, Xbox Live / title hub API |
-| `Services/Xbox/XboxAuthService.cs` | Sign-in flow (embedded WebView2 or paste fallback) |
-| `Services/Xbox/XboxTokenStore.cs` | Encrypted token files (DPAPI) |
-| `Services/Xbox/XboxInstallClient.cs` | Install URIs (`msxbox://`, Store PDP) |
-| `Services/LibraryProviders/XboxCloudLibraryProvider.cs` | Uninstalled catalog entries |
-| `Services/GameLibraryService.cs` | Scanner + cloud provider orchestration |
-
-**Dependencies:** [GameFinder.StoreHandlers.Xbox](https://www.nuget.org/packages/GameFinder.StoreHandlers.Xbox) (installed scan), Xbox Live REST APIs (cloud).
+| `internal/providers/xbox/scanner_windows.go` | Pure-Go installed game scanner: enumerates fixed drives (`GetLogicalDrives` / `GetDriveTypeW`), parses binary `.GamingRoot` (`RGBX`), scans `XboxGames` and `GamingServices\PackageRepository\Root` |
+| `internal/providers/xbox/manifest.go` | Parses `AppxManifest.xml` (or `Content\AppxManifest.xml`) for `Identity@Name`, `DisplayName`, `Category`, `Application@Id`, `Executable`, and local package logos |
+| `internal/providers/xbox/oauth.go` | Exchanges Microsoft OAuth2 authorization code + PKCE `code_verifier` → Xbox Live (`user.auth.xboxlive.com`) → XSTS (`xsts.auth.xboxlive.com`), persisting tokens via DPAPI |
+| `internal/providers/xbox/cloud.go` | `CreateOAuthSession` (PKCE S256 + CSRF state), `CloudClient`, PC Game Pass SIGL v2 + Microsoft DisplayCatalog v7.0 batch fetcher, poster selection, and on-demand PFN → Store ProductId lookup |
+| `internal/providers/xbox/adapter.go` | Clean Architecture adapters implementing `application.InstalledScanner`, `application.CloudLibraryProvider`, `application.XboxAccountGateway`, `application.LaunchTargetResolver`, and `application.IdleConnectionCloser` |
+| `internal/storage/xbox_tokens.go` | `XboxTokenStore`: DPAPI-encrypted `%LocalAppData%\OpenGameHUB\xbox\{login.dat,xsts.dat}` |
 
 ---
 
-## Installed games
+## Installed games (`xbox.InstalledScanner`)
 
-```
-RefreshLibraryAsync
-  └─ ScanAllGames
-       └─ XboxGamePassScanner.Scan()
-            ├─ XboxHandler.FindAllGames()
-            ├─ AppxManifest.xml validation
-            └─ UnifiedGame (Platform.GamePass, LaunchSpec, CatalogCoverUrl)
-```
+### Library root discovery (`discoverGamingRoots`)
 
-Stable ID: `gamepass:path:{sha256(installPath)[:16]}`  
-`PlatformGameId` = PFN / GameFinder id when available.
+1. **Fixed drives**: Queries `kernel32.dll!GetLogicalDrives` and `GetDriveTypeW` (`DRIVE_FIXED = 3`). On every fixed drive:
+   - Reads `<drive>\.GamingRoot` and parses its binary header (`ParseGamingRoot`): 4-byte ASCII magic `"RGBX"`, 4-byte little-endian version, followed by a UTF-16LE null-terminated relative path (e.g. `XboxGames`).
+   - Also checks `<drive>\XboxGames` directly.
+2. **GamingServices registry**: Enumerates subkeys of `HKLM\SOFTWARE\Microsoft\GamingServices\PackageRepository\Root` (both 64-bit and 32-bit registry views) and adds each subkey's `Root` string value.
 
-Launch order: manifest exe → `shell:AppsFolder\...` → `XboxPcApp.exe` + ApplicationId.
+### Manifest scanning (`ScanInstalledFromRoots` + `manifest.go`)
 
-See [Launch strategies](#launch-strategies) and [Manifest parsing](#manifest-parsing-xboxmanifestreader) below.
+For each game directory under a discovered root:
 
----
-
-## Cloud library (Microsoft account)
-
-### User flow
-
-1. **Settings** → *Xbox / Game Pass library* → **Connect Microsoft account**
-2. Embedded WebView2 opens Microsoft OAuth (isolated profile, allowlisted hosts). The app captures `code=` from the redirect automatically.
-3. **Fallback** if WebView2 is unavailable: system browser + paste redirect URL into `XboxPasteAuthWindow`.
-4. Tokens saved under `%LocalAppData%\OpenGameHUB\xbox\` (DPAPI-encrypted)
-5. **Refresh library** → `titlehub.xboxlive.com` title history → PC games not installed appear as `IsInstalled = false`
-
-See [auth-browser-security.md](auth-browser-security.md) for OAuth browser controls.
-
-Disconnect: Settings → **Disconnect Microsoft account** (deletes tokens + gamertag in settings).
-
-### API chain (after OAuth code exchange)
-
-1. `login.live.com/oauth20_token.srf` → Microsoft access + refresh token  
-2. `user.auth.xboxlive.com/user/authenticate` → user token  
-3. `xsts.auth.xboxlive.com/xsts/authorize` → XSTS token (saved)  
-4. `titlehub.xboxlive.com/users/xuid({xuid})/titles/titlehistory/decoration/detail` → library  
-5. Optional: `userstats.xboxlive.com/batch` → `MinutesPlayed` per title  
-
-Uses the same public OAuth client id as community tools (Playnite Xbox plugin). **Not an official third-party API** — Microsoft may change or block it.
-
-### Cloud catalog entries
-
-| Field | Source |
-|-------|--------|
-| `Id` | `gamepass:catalog:{pfn}` |
-| `PlatformGameId` | PFN (package family name) |
-| `Title` | Title hub `name` (normalized) |
-| `PlaytimeMinutes` | User stats API when available |
-| `LaunchSpec` | `msxbox://game/?productId=…` or `ms-windows-store://pdp/?PFN=…` |
-
-Filtering:
-
-- `type == "Game"` and `devices` contains `"PC"`
-- Skips titles already installed (match PFN or normalized title)
-
-### Limitations (documented by Playnite)
-
-- May **not** list every Game Pass title you can install from the Xbox app
-- Games never started on PC may be missing from title history
-- EA Play on Game Pass may not appear
-- Auth can break if Microsoft changes OAuth — refresh tokens mitigate short-term expiry
+- Locates `AppxManifest.xml` at `{gameDir}\AppxManifest.xml` or `{gameDir}\Content\AppxManifest.xml`.
+- Keeps manifests where `Properties/Category` is `games`/`game` or an `Application` element declares a non-empty `Executable`.
+- Resolves title from `Properties/DisplayName` (falling back to the folder name when empty or an unresolved `ms-resource:` URI).
+- Resolves local fallback artwork from `Square150x150Logo`, `Properties/Logo`, `Square44x44Logo`, or `VisualElements/Logo` (deferred in the cover cascade so high-res Store/IGDB/SteamGridDB covers are tried first).
+- **Stable ID**: `gamepass:path:{sha256(normalizedInstallPath)[:16]}`
+- **PlatformGameId**: `Identity@Name` (or directory name)
+- **LaunchSpec**: `executable` — manifest executable (under `{gameDir}` or `{gameDir}\Content`, skipping utility executables) or fallback from `domain.FindBestGameExecutable(gameDir)`.
 
 ---
 
-## Installing Game Pass games
+## Microsoft account OAuth & DPAPI tokens
 
-### Installed games
+### Sign-in flow (`AuthUseCase.ConnectXbox`)
 
-Launch only (no install action).
+1. User clicks **Connect Xbox** in Settings.
+2. `xbox.CreateOAuthSession()` generates:
+   - 32-byte random base64url CSRF `state`
+   - 64-byte random base64url PKCE `code_verifier` + SHA-256 `code_challenge` (`code_challenge_method=S256`)
+   - Authorize URL on `https://login.live.com/oauth20_authorize.srf` (`redirect_uri=https://login.live.com/oauth20_desktop.srf`, `scope=Xboxlive.signin Xboxlive.offline_access`).
+3. `ogh-auth.exe` opens an isolated WebView2 window allowlisted strictly to `login.live.com`, `login.microsoftonline.com`, `account.live.com`, and `signup.live.com` (see [auth-browser-security.md](auth-browser-security.md)).
+4. On redirect to `login.live.com/oauth20_desktop.srf`, `ogh-auth.exe` verifies `state`, extracts `code`, closes the browser, and deletes the temporary `AuthProfile`.
+5. Outside WebView2, `CloudClient.CompleteLogin(ctx, code, codeVerifier)` runs the 3-step token exchange:
+   - `POST https://login.live.com/oauth20_token.srf` (with `code_verifier`) → Microsoft Live access & refresh tokens → DPAPI `%LocalAppData%\OpenGameHUB\xbox\login.dat`
+   - `POST https://user.auth.xboxlive.com/user/authenticate` (`RpsTicket: "d=" + accessToken`) → XBL User Token
+   - `POST https://xsts.auth.xboxlive.com/xsts/authorize` (`SandboxId: "RETAIL"`, `RelyingParty: "http://xboxlive.com"`) → XSTS token + Gamertag (`DisplayClaims.Xui[0].Gtg`) → DPAPI `%LocalAppData%\OpenGameHUB\xbox\xsts.dat`
+6. `XboxGamertag` is saved to `settings.json` for UI display only.
 
-### Cloud entries (`IsInstalled = false`)
+If `ogh-auth.exe` / WebView2 is unavailable, `AuthUseCase.ConnectXbox` opens the authorize URL in the system browser as fallback.
 
-`MainWindowViewModel` (Game Pass branch) → `XboxInstallClient`:
+### Disconnect
 
-| URI | Purpose |
-|-----|---------|
-| `msxbox://game/?productId={id}` | Xbox PC app product page |
-| `ms-windows-store://pdp/?ProductId={id}` | Microsoft Store |
-| `ms-windows-store://pdp/?PFN={pfn}` | Store by package family name |
-| Open `XboxPcApp.exe` | Manual fallback |
-| `ms-windows-store://navigatetopage/?Id=Gaming` | Store gaming hub |
+`AuthUseCase.DisconnectXbox` calls `XboxTokenStore.Clear()` (removing `login.dat`, `xsts.dat`, and any legacy `xsts-licensing.dat`) and clears `XboxGamertag` in `settings.json`.
 
-OpenGameHUB does **not** download games silently — the user confirms install in Microsoft's UI. Refresh the library after install completes.
+---
 
-#### Store product id resolution (install fix)
+## PC Game Pass cloud catalog (`xbox.CloudProvider`)
 
-The `productId` baked into the cloud entry's `LaunchSpec` comes from the title-history
-fields (`windowsPhoneProductId` / `modernTitleId`), which are **legacy numeric ids**
-(e.g. `2080211397`). The Xbox app's `msxbox://game/?productId=…` deep link expects the
-current **Store "big-id"** instead (e.g. `9MWR1NC6VQ6L`). Passing the legacy id makes the
-Xbox app open but fail with *"We couldn't load the content. Confirm you have permission to
-view this product…"*.
+When `XboxTokenStore.HasTokens()` is true (`login.dat` and `xsts.dat` both present and non-empty), `CloudClient.ScanCloudGames` fetches the installable PC Game Pass catalog:
 
-Fix: when the user clicks **Install** on a Game Pass game, we resolve the real big-id from
-the reliably-known **PFN** before launching:
+1. **SIGL v2 catalog IDs**:
+   ```text
+   GET https://catalog.gamepass.com/sigls/v2?id=fdd9e2a7-0fee-49f6-ad69-4354098401ff&language=en-us&market=US
+   ```
+2. **DisplayCatalog v7.0 batch metadata**:
+   - Batches 25 product IDs per request (`productBatchSize = 25`):
+     ```text
+     GET https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={ids}&market=US&languages=en-us
+     ```
+   - Filters to PC-installable titles (`IsInstallableOnPc`): checks `(PC)` / `(Windows)` title markers, `ProductGroupName` containing `pc`, attributes `PcGamePad` or `XPA`, or SKU `InstallationTerms` containing `restrictivepc`, `installationtermspc`, `restrictivexpa`, or `installationtermsxpa`.
+   - Extracts `PackageFamilyName`, normalized title (stripping `(PC)`, `(Windows)`, `(BATTLEMODE)`, `for Windows 10`, `- Windows 10`), and best cover via `SelectPosterURL` (largest pixel area matching `Poster` → `BoxArt` → `BrandedKeyArt` → `TitledHeroArt` → `Tile` → `Logo`, normalized to HTTPS).
+3. **Deduplication against installed games**: Excludes entries whose PFN or normalized title matches an already-installed `PlatformGamePass` entry.
+4. **Cloud entry fields**:
+   - **Stable ID**: `gamepass:catalog:{lowercase(pfn || storeProductId || title)}`
+   - **PlatformGameId**: `pfn` (or `storeProductId`)
+   - **CatalogCoverUrl**: high-resolution DisplayCatalog `Poster` URL
+   - **LaunchSpec**: `protocol` → `msxbox://game/?productId={storeProductId}` (or `ms-windows-store://pdp/?PFN={pfn}` if no product ID was returned)
 
-```
-XboxInstallClient.ResolveStoreProductIdAsync(pfn)
-  └─ GET displaycatalog.mp.microsoft.com/v7.0/products/lookup
-         ?market={m}&languages={l}&alternateId=PackageFamilyName&value={pfn}
-  └─ Products[0].ProductId  → e.g. 9MWR1NC6VQ6L
+---
+
+## On-demand install target resolution (`xbox.LaunchTargetResolver`)
+
+When a user clicks **Install** on an uninstalled Game Pass entry whose `LaunchSpec` starts with `ms-windows-store://` and has a `PlatformGameId` (PFN), `LibraryUseCase` invokes `xbox.LaunchTargetResolver.ResolveLaunchTarget` (6-second timeout):
+
+```text
+GET https://displaycatalog.mp.microsoft.com/v7.0/products/lookup
+    ?alternateId=PackageFamilyName&value={pfn}&market=US&languages=en-us&fieldsTemplate=Details
 ```
 
-- Public display-catalog endpoint, **no authentication** required.
-- Runs once, only at install-click time (not during library refresh).
-- On any failure (network, no match) it returns `null`, and `XboxInstallClient.StartInstall`
-  falls back to the PFN-based Store PDP (`ms-windows-store://pdp/?PFN={pfn}`).
-
-> **Protocol launch note:** `Process.Start` with `UseShellExecute = true` hands protocol
-> URIs to the packaged Store/Xbox app and often returns `null` *even on success*, so
-> `XboxInstallClient` no longer treats a `null` return as a failure — only a thrown
-> `Win32Exception` (e.g. an unregistered protocol) counts as one.
+If DisplayCatalog returns a Store big-ID (e.g. `9MWR1NC6VQ6L`), the launch target is upgraded to `msxbox://game/?productId={bigId}` so the Xbox PC app opens directly to the installable product page; otherwise the original `ms-windows-store://` URI is launched as fallback.
 
 ---
 
-## Manifest parsing (`XboxManifestReader`)
+## Storage paths
 
-| Field | XML source | Use |
-|-------|------------|-----|
-| Title | `Properties/DisplayName` | `UnifiedGame.Title` |
-| Executable / ApplicationId | `Applications/Application` | Launch |
-| Cover | Store `Poster` (720×1080), then the manifest logo | `CatalogCoverUrl` |
-
-The portrait comes from the public display catalog (`Poster`, else a taller image, else `BoxArt`). The manifest logo (`Square150x150Logo`, `Logo`, …) is only used when that poster cannot be downloaded. `XboxManifestReader.EnrichCatalogCoverUrls` backfills the local logo after DB load.
+| Path | Contents |
+|------|----------|
+| `%LocalAppData%\OpenGameHUB\xbox\login.dat` | Microsoft OAuth access/refresh tokens (Windows DPAPI `CurrentUser`) |
+| `%LocalAppData%\OpenGameHUB\xbox\xsts.dat` | XSTS authorization token & Gamertag claims (Windows DPAPI `CurrentUser`) |
+| `%LocalAppData%\OpenGameHUB\settings.json` → `XboxGamertag` | Display-only gamertag for Settings UI |
 
 ---
 
-## Launch strategies
+## Related documents
 
-1. **Executable** — manifest exe or largest non-utility `.exe`  
-2. **Shell URI** — `shell:AppsFolder\{PackageFamilyName}!{AppId}` via PowerShell `Get-AppxPackage`  
-3. **Xbox PC App** — `XboxPcApp.exe` + ApplicationId  
-4. Fallback executable path
-
----
-
-## Storage
-
-| Path | Content |
-|------|---------|
-| `%LocalAppData%\OpenGameHUB\xbox\login.dat` | OAuth tokens (DPAPI) |
-| `%LocalAppData%\OpenGameHUB\xbox\xsts.dat` | XSTS session (DPAPI) |
-| `settings.json` → `XboxGamertag` | Display only (UI) |
-
----
-
-## Settings UI
-
-`SettingsWindow` — section **Xbox / Game Pass library** (always visible on Windows):
-
-- Connect / disconnect Microsoft account
-- Status text with gamertag when known
-
----
-
-## Legal / risk
-
-| Aspect | Level |
-|--------|-------|
-| Installed Appx scan | Low |
-| Cloud via Xbox Live APIs + community OAuth client | Medium — undocumented for third parties; user-provided account |
-
----
-
-## Related docs
-
-- [cloud-providers.md](cloud-providers.md) — `XboxCloudLibraryProvider`
-- [platform-integrations.md](platform-integrations.md) — summary table
-- [metadata-and-covers.md](metadata-and-covers.md) — manifest logos
+- [platform-integrations.md](platform-integrations.md) — cross-platform summary
+- [cloud-providers.md](cloud-providers.md) — `CloudLibraryProvider` & `LaunchTargetResolver` ports
+- [auth-browser-security.md](auth-browser-security.md) — PKCE + CSRF state & isolated WebView2 host
+- [metadata-and-covers.md](metadata-and-covers.md) — deferred local manifest logo fallback

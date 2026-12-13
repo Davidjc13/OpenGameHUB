@@ -2,281 +2,142 @@
 
 ## Goal
 
-Show covers in the library grid, list view, and detail panel without requiring the user to configure external APIs. Users can also **replace any cover** with a local image; that choice survives library refreshes.
+Display crisp, aspect-normalized covers across Desktop Mode (grid, list, detail drawer) and Console Mode (carousel and blurred hero backdrop) **without requiring external API keys**, while supporting user-uploaded custom covers and keeping RAM strictly bounded even on 1,000+ game libraries.
+
+Everything in the cover pipeline is **100% pure Go (`CGO_ENABLED=0`)** using the Go standard library (`image/jpeg`, `image/png`, `image/gif`) and `golang.org/x/image` (`draw.BiLinear`, `webp`) — zero GDI+, Skia, or C# image wrappers.
 
 ---
 
 ## Storage layout
 
-| Path | Role |
-|------|------|
-| `%LocalAppData%\OpenGameHUB\covers\{sanitizedGameId}.jpg` | Cached cover file (downloaded or user-uploaded) |
-| `library.db` → `cover_path` | Last known path to the cover file |
-| `library.db` → `custom_cover` | `1` if the user chose a custom image (blocks auto-download overwrite) |
+| Path / Column | Role |
+|---------------|------|
+| `%LocalAppData%\OpenGameHUB\covers\{sanitizedGameId}.jpg` | Disk cover cache: normalized **600×900 JPEG** (quality 85) |
+| `library.db` → `games.cover_path` | Persisted path to the cached cover file |
+| `library.db` → `games.custom_cover` | `1` when the user selected a custom image (blocks auto-download overwrite across refreshes) |
 
-`CoverPathHelper` (`Services/CoverPathHelper.cs`) resolves paths:
-
-- `GetCachePath(gameId)` — deterministic filename from `UnifiedGame.Id`
-- `ResolveExistingPath(game)` — prefers persisted `CoverPath`, falls back to cache file if it exists and passes validation
-
-**Why one file per game ID:** simple upsert on refresh; no orphan cleanup beyond explicit reset.
+Filename sanitization (`storage.SanitizeFileName` / `covers.sanitizeFileName`) replaces control characters and Windows-reserved path characters (`<>:"/\|?*`) with `_`.
 
 ---
 
-## Orchestrator: `MetadataService`
+## Clean Architecture contracts (`internal/application/ports.go`)
 
-File: `Services/MetadataService.cs`
+```go
+type CoverSource interface {
+    Name() string
+    Resolve(ctx context.Context, game domain.UnifiedGame, settings domain.AppSettings) (string, error)
+}
 
-### `ReconcileCachedCovers`
-
-After loading or refreshing the library:
-
-- For each game, if a file already exists in `covers/` or the install folder, update `CoverPath` in memory/DB
-- Does not download anything — only aligns existing paths
-
-### `EnrichCoversAsync`
-
-Downloads missing covers (configurable limit, e.g. 32 in background from `MainWindowViewModel`):
-
-```
-For each game without valid CoverPath AND NOT HasCustomCover:
-  1. LocalCoverScanner — search .jpg/.png in InstallPath
-  2. If CatalogCoverUrl (Steam/Ubisoft CDN) → download
-  3. If known Steam AppId → Steam CDN
-  4. IgdbClient (if credentials)
-  5. SteamGridDbClient (if API key)
-  6. SteamStoreSearchClient — search Steam store by title
-  7. WikipediaCoverClient
-  8. RiotCoverClient — fixed IGDB image IDs for LoL, Valorant, etc.
+type CoverService interface {
+    ReconcileCachedCovers(games []domain.UnifiedGame) int
+    EnsureCover(ctx context.Context, game *domain.UnifiedGame) (string, error)
+    EnrichCovers(ctx context.Context, games []domain.UnifiedGame, maxCovers int, onProgress func(done, total int)) int
+    SetCustomCover(game *domain.UnifiedGame, sourceImagePath string) error
+    ResetCustomCover(ctx context.Context, game *domain.UnifiedGame) (string, error)
+    CachePathFor(gameID string) string
+    ClearCache() error
+}
 ```
 
-Saves to `%LocalAppData%\OpenGameHUB\covers\` via `CoverPathHelper`.
+`covers.MetadataService` (`internal/covers/metadata.go`) implements `application.CoverService` and `application.IdleConnectionCloser`. It depends only on:
 
-### `EnsureCoverAsync`
+- `application.CoverPathStore` (persists `UpdateCoverPath`, `SetCustomCover`, `ResetCustomCover`)
+- `application.SettingsReader` (reads `CoverQualityMode`, IGDB, and SteamGridDB credentials)
+- `[]application.CoverSource` (platform cover sources injected by the Composition Root from `providers.NewDefaultRegistry().CoverSources()`)
 
-Used when the UI loads a single game's cover (`GameItemViewModel.LoadCoverAsync`):
-
-1. If `HasCustomCover` → only register existing file on disk; **never** auto-download
-2. Else if file already exists → register and return
-3. Else → run the download cascade once
-
-### Custom covers
-
-| Method | What it does |
-|--------|--------------|
-| `TrySetCustomCover(game, sourceImagePath)` | Resize/copy image to cache, set `CoverPath`, set `HasCustomCover = true` in DB |
-| `TryResetCustomCoverAsync(game)` | Clear flag, delete cache file, re-run download cascade |
-
-Flow when the user picks an image (`MainWindowViewModel.ChangeCustomCoverAsync`):
-
-```
-File picker (image/*)
-  → GameLibraryService.TrySetCustomCover
-       → CoverImageProcessor.TryResizeToCacheFile
-       → MetadataService updates CoverPath + custom_cover in SQLite
-  → GameItemViewModel.ApplyCoverFromPathAsync (reload bitmap)
-  → ApplyVisibleCovers()
-```
-
-Reset (`ResetCustomCoverAsync`):
-
-```
-ReleaseCover() on selected item
-  → TryResetCustomCoverAsync (delete custom file, HasCustomCover = false)
-  → DownloadCoverAsync (automatic sources again)
-  → ApplyVisibleCovers()
-```
-
-**Why `HasCustomCover` in DB:** `SyncScannedGames` re-upserts games from scan; the flag is preserved per `id` so a refresh does not wipe a user choice or trigger re-download over their image.
-
-`GameDatabase.SyncScannedGames` reads existing `custom_cover` values before upsert and reapplies them to incoming scan rows.
+Sources returning multiple ordered fallback URLs implement the optional `covers.MultiURLCoverSource` extension (`ResolveAll`).
 
 ---
 
-## Image processing: `CoverImageProcessor`
+## Injected platform cover sources (`internal/providers/cover_sources.go`)
 
-File: `Services/CoverImageProcessor.cs`
+Registered in priority order by `providers.NewDefaultRegistry()`:
 
-When the user uploads a cover:
-
-| Constraint | Value |
-|------------|-------|
-| Max width | 600 px |
-| Max height | 900 px |
-| Output format | JPEG, quality 85% |
-| Upscale | Never — images smaller than max keep original dimensions |
-| Fallback | If resize fails, copy source as-is if it passes `SafeImageValidator` |
-
-Uses `System.Drawing.Common` (Windows-only build). Same validator as remote downloads.
-
-**Why resize:** grid/list thumbnails do not need 4K posters; smaller files reduce RAM and disk use across large libraries.
+| Order | Source (`Name()`) | Behavior |
+|-------|-------------------|----------|
+| 1 | `SteamLocalCoverSource` (`steam-local-cache`) | Zero-network lookup in `<steamDir>\appcache\librarycache` (legacy flat `<id>_library_600x900*.jpg` / `<id>_header.jpg` and nested `<id>\...\*library_capsule*.jpg`) |
+| 2 | `CatalogURLCoverSource` (`catalog-url`) | Uses HTTPS `game.CatalogCoverUrl` already attached during scanning/enrichment (Epic `keyImages`, Xbox DisplayCatalog `Poster`, Ubisoft CDN, etc.) |
+| 3 | `SteamCDNCoverSource` (`steam-cdn`) | Deterministic Fastly Steam CDN URLs (`library_600x900.jpg`, `library_600x900_2x.jpg`, `header.jpg`) |
+| 4 | `BattleNetCoverSource` (`battlenet-cdn`) | Blizzard CDN (`bnetproduct-a.akamaihd.net`) + static IGDB cover IDs from `battlenet/games.json` |
+| 5 | `RiotCoverSource` (`riot-catalog`) | Static IGDB `t_cover_big` URLs keyed by Riot product slug, launch flag, or title |
+| 6 | `RockstarCoverSource` (`rockstar-cdn`) | Rockstar FOB CDN (`media-rockstargames-com.akamaized.net/.../fob/1280/<slug>.jpg`) + IGDB fallback |
+| 7 | `SteamStoreAPICoverSource` (`steam-store-api`) | Queries `store.steampowered.com/api/appdetails` for hash-based `header_image`, `background_raw`, and `capsule_image` |
 
 ---
 
-## External clients
+## Resolution cascade (`MetadataService.EnsureCover`)
 
-| Client | API | Credentials |
-|--------|-----|-------------|
-| `IgdbClient` | Twitch OAuth → `api.igdb.com` | Client ID + Secret (Settings) |
-| `SteamGridDbClient` | `steamgriddb.com` | API key (Settings) |
-| `WikipediaCoverClient` | Wikipedia REST | None |
-| `SteamStoreSearchClient` | Steam store search | None |
-| `RiotCoverClient` | Static IGDB image IDs | None |
-| `BattleNetCoverClient` | Blizzard CDN card, else static IGDB image id | None |
+For a game without a valid cached cover on disk (and `HasCustomCover == false`):
 
-Steam CDN, Ubisoft CDN, and Xbox manifest logos do not go through `MetadataService` the same way: they are used as `CatalogCoverUrl` during scanning (`SteamWebApiService.EnrichCatalogCoverUrls`, `UbisoftCatalogReader.EnrichCatalogCoverUrls`, `XboxManifestReader.EnrichCatalogCoverUrls`). A local Steam library capsule (`appcache/librarycache/{appid}/library_600x900.jpg`) is preferred over the CDN. Xbox tries the Store poster before copying the local manifest logo.
+1. **Already cached**: Checks existing `game.CoverPath` or `{covers}/{sanitizedGameId}.jpg` via `IsValidImageFile` (magic-byte validation).
+2. **Level 0 (zero network)**:
+   - `FindLocalCover(game.InstallPath)` — scans for `cover.*`, `poster.*`, `keyart.*`, `tile.*`, `library_600x900.jpg`, `header.jpg`, `splash.*`, etc. (≥ 20 KB valid images) inside the game's install directory.
+   - Local non-HTTP `CatalogCoverUrl` (deferred for Xbox Game Pass so high-res Store/API posters are preferred over low-res `AppxManifest.xml` square tiles).
+3. **Level 1 (injected `[]application.CoverSource`)**: Iterates all 7 platform sources above in order, downloading HTTPS candidates or ingesting local file paths (e.g. Steam's local `librarycache`).
+4. **Level 2 (optional user-configured APIs)**:
+   - `IgdbClient.FindCoverURL` — Twitch OAuth `client_credentials` token (cached in memory) → `POST https://api.igdb.com/v4/games` → `t_cover_big` URL.
+   - `SearchSteamGridDB` — `steamgriddb.com/api/v2/search/autocomplete` → `grids/game/{id}?dimensions=600x900`.
+5. **Level 3 (free web search fallbacks)**:
+   - `SearchSteamStoreCovers` — `store.steampowered.com/api/storesearch` → Steam CDN + `appdetails`.
+   - `SearchWikipediaCover` — `en.wikipedia.org/w/api.php` (`prop=pageimages&pithumbsize=600`).
+6. **Deferred fallback**: For Xbox Game Pass games where no remote poster succeeded, ingests the local `AppxManifest.xml` logo.
 
-See [riot.md](riot.md) for how `RiotCoverClient` maps product slugs to cover URLs.
-
----
-
-## Download safety
-
-- `SafeImageDownloader` + `SafeImageValidator` — validates image type/size before saving
-- `HttpClient` with User-Agent `OpenGameHUB/1.0` and 8 s timeout
-
-**Why validate:** URLs come from third-party searches and APIs; avoid saving HTML or huge files as "covers".
+Every downloaded or local cover is normalized to **600×900 JPEG (quality 85)** via `NormalizeToCacheFile` (center-cropped to 2:3 aspect ratio, bilinear-scaled, written atomically via `.tmp` + rename) and persisted through `CoverPathStore.UpdateCoverPath`.
 
 ---
 
-## `MetadataSearchHelper`
+## Bounded background enrichment (`MetadataService.EnrichCovers`)
 
-Title normalization for search and deduplication:
-
-- Strips suffixes like ` - Windows`, `(PC)`, GOTY editions, etc.
-- Used when comparing Epic vs Riot/Ubisoft and when matching favorites by title
-
----
-
-## UI layer
-
-### Settings
-
-| Setting | Field | Effect |
-|---------|-------|--------|
-| Cover quality | `AppSettings.CoverQualityMode` (`Low` / `High` / `None`) | Controls decode sizes, whether library/detail covers load, background download cap — see `CoverQualitySettings` |
-| Library layout | `AppSettings.LibraryViewMode` | `Grid` or `List` — persisted across sessions |
-| Grid card size | `AppSettings.GridCardSize` | User slider; `LibraryGridMetrics` derives columns, rows, and page size from viewport + card width |
-
-### Main window commands
-
-| Command | Binding | Action |
-|---------|---------|--------|
-| `ChangeCustomCoverCommand` | Detail panel | File picker → `TrySetCustomCover` |
-| `ResetCustomCoverCommand` | Detail panel (visible when `SelectedGameHasCustomCover`) | Restore automatic cover |
-| `SetGridView` / `SetListView` | Toolbar toggle | Switches `LibraryViewMode` |
-
-List view uses the same `GameItemViewModel` cover properties (`DisplayListCover`) with a horizontal row template in `MainWindow.axaml`.
-
-### `GameItemViewModel` and `CoverImageLoader`
-
-| Property / method | Role |
-|-------------------|------|
-| `CoverImage` | Avalonia `Bitmap` for the tile |
-| `ShowCoverInGrid` | Whether this row is on the current page and covers are enabled |
-| `DisplayGridCover` / `DisplayListCover` | `ShowCoverInGrid && HasCover` |
-| `LoadCoverAsync` | Cache-first, or `MetadataService.EnsureCoverAsync` when enriching |
-| `ReleaseCover` | `Dispose()` bitmap and clear `HasCover` |
-
-`CoverImageLoader` (legacy helper) may still be referenced for shared loading patterns; grid cells use `GameItemViewModel` directly.
+- Returns immediately if `CoverQualityMode == CoverQualityNone`.
+- Runs `ReconcileCachedCovers` first to register any already-cached files without network traffic.
+- Downloads missing covers with **strict bounded concurrency (max 2 worker goroutines)** up to `maxCovers` (0 = unlimited).
+- Calls `debug.FreeOSMemory()` when the batch finishes to return transient decode buffers to Windows.
 
 ---
 
-## Memory management
+## Custom covers (`SetCustomCover` / `ResetCustomCover`)
 
-Large libraries + covers can use significant RAM. Mitigations live in `MainWindowLibraryViewModel` (`ApplyVisibleCovers`, pagination) and `CoverQualitySettings`.
-
-See [performance-profiling.md](performance-profiling.md) for VMMap, the dev overlay, `dotnet-counters`, software rendering (`OPENGAMEHUB_RENDER_SOFTWARE=1`), and `tools/Diag`.
-
-Uninstalled tiles keep a `Border.overlay-dim` over the cover instead of lowering `Image.Opacity` (which can force extra compositor layers). `CoverImageLoader` never falls back to a full-resolution bitmap; the cap is `MaxFallbackDecodeWidth` (512). `ReleaseCover` clears the bound bitmap first and disposes it on the next UI background cycle.
-
-### Pagination
-
-`LibraryGridMetrics.Calculate` sets `PageSize` and `RenderCount` from viewport size and grid card width (not a fixed page size). `ApplyCurrentPage` binds only the current slice to `Games`; covers load for visible rows only.
-
-### `ApplyVisibleCovers`
-
-Called on page change, cover quality toggle, and after custom cover update:
-
-```
-If _suppressCoverLoading:
-  → all games ShowCoverInGrid = false (startup / refresh in progress)
-
-If CoverQualityMode.None (no library covers):
-  → hide all grid covers
-  → ReleaseCover() on every game except SelectedGame (if detail covers disabled)
-  → optional GC.Collect (optimized)
-
-Else:
-  → ReleaseCover() on games NOT on current page (except SelectedGame)
-  → ShowCoverInGrid = true + EnsureCoverAsync() for current page items
-```
-
-Decode width comes from the active profile (`GridDecodeWidth` / `ListDecodeWidth` / `DetailDecodeWidth`).
-
-### Refresh lifecycle
-
-```
-MainWindowLibraryViewModel starts with _suppressCoverLoading = true
-
-RefreshLibraryAsync completes:
-  → ReleaseAllGameCovers() (dispose all old bitmaps)
-  → replace _allGames with new GameItemViewModel instances
-  → _suppressCoverLoading = false
-  → ApplyFilter() → ApplyVisibleCovers()
-  → StartBackgroundCoverEnrichment() (batch download up to BackgroundMaxCovers)
-```
-
-**Why suppress during refresh:** avoids loading covers for VMs that are about to be discarded, which caused ~40 MB extra peak RAM at startup.
-
-### Selection behavior
-
-When changing selection, the previous game's cover is released **only if** it is not on the current page (`OnSelectedGameChanged`). Clicking the same game again deselects it (toggle).
+- **Set custom cover**: User picks an image in the Detail Drawer (`dialogs.OpenImage`). `MetadataService.SetCustomCover` normalizes it to 600×900 JPEG at `CachePathFor(game.Id)`, sets `game.HasCustomCover = true`, and commits via `CoverPathStore.SetCustomCover`. `GameDatabase.SyncScannedGames` preserves `custom_cover = 1` and `cover_path` across every subsequent library refresh.
+- **Reset custom cover**: `MetadataService.ResetCustomCover` clears `HasCustomCover`, removes the cached file, calls `CoverPathStore.ResetCustomCover`, and re-runs `EnsureCover` from automatic sources.
 
 ---
 
-## Database persistence on refresh
+## Download safety (`internal/covers/downloader.go`)
 
-`GameDatabase.SyncScannedGames`:
+`SafeDownloader.DownloadAndNormalize` enforces defense-in-depth before decoding any remote image:
 
-1. Preserves `is_favorite` and `custom_cover` from existing rows
-2. Re-applies `cover_path` from DB if the scan row has no cover but DB still has a valid path
-3. Deletes games no longer returned by scan (cloud providers re-add owned titles)
-
-Custom cover files on disk are **not** deleted on refresh — only on explicit reset or if the game row is deleted.
-
----
-
-## Why so many automatic sources
-
-No single source covers all titles:
-
-- Steam CDN only for Steam AppIds
-- IGDB/SteamGridDB require registration
-- Wikipedia is imprecise but free
-- Local covers sometimes exist in game folders (especially GOG/older titles)
-- Riot titles use a fixed IGDB map when GameLib reports generic names
-
-The cascade pipeline maximizes coverage without requiring configuration. Custom covers are the escape hatch when automatic sources fail or the user prefers different art.
+| Control | Implementation |
+|---------|----------------|
+| **HTTPS-only + DNS-label host allowlist** | `IsCoverURLAllowed` checks `https://` and compares DNS labels right-to-left against `AllowedCoverHosts` (`steamstatic.com`, `igdb.com`, `steamgriddb.com`, `wikimedia.org`, `epicgames.com`, `unrealengine.com`, `ubistatic3-a.akamaihd.net`, `media-rockstargames-com.akamaized.net`, `bnetproduct-a.akamaihd.net`, `store-images.s-microsoft.com`). |
+| **Redirect validation** | Re-checks the final `resp.Request.URL` after HTTP redirects against `AllowedCoverHosts`. |
+| **Size cap** | `MaxCoverDownloadBytes = 10 MiB` (`io.LimitReader`). |
+| **Magic-byte validation** | `IsValidImageBytes` verifies JPEG (`FF D8 FF`), PNG, GIF87a/89a, or WebP (`RIFF....WEBP`) headers before writing/decoding. |
+| **Timeouts** | 8 s HTTP client timeout, 10 s per-URL download context timeout, `User-Agent: OpenGameHUB/1.0`. |
 
 ---
 
-## Related files
+## UI thumbnail loading & memory bounds (`internal/ui/cover_loader.go`)
 
-| File | Role |
-|------|------|
-| `Services/MetadataService.cs` | Download cascade, custom cover API |
-| `Services/CoverImageProcessor.cs` | User upload resize |
-| `Services/CoverPathHelper.cs` | Cache paths |
-| `Services/CoverImageLoader.cs` | Decode throttle, width cap, no full-file fallback |
-| `Services/LocalCoverScanner.cs` | Install-folder images |
-| `Services/SafeImageDownloader.cs` / `SafeImageValidator.cs` | Validation |
-| `ViewModels/GameItemViewModel.cs` | Per-tile bitmap lifecycle |
-| `ViewModels/MainWindow/MainWindowLibraryViewModel.cs` | `ApplyVisibleCovers`, pagination, custom cover commands |
-| `ViewModels/MainWindow/MainWindowDevMetricsViewModel.cs` | Dev-only RAM/cover counters overlay |
-| `Infrastructure/AppResourceSnapshot.cs` | Process and GC snapshot helpers |
-| `Data/GameDatabase.cs` | `custom_cover` column, migration |
-| `Models/UnifiedGame.cs` | `HasCustomCover`, `CoverPath` |
-| `Models/LibraryViewMode.cs` | Grid vs List enum |
+To keep desktop and console RAM under target budgets (see [performance-profiling.md](performance-profiling.md)):
 
-See also [data-model.md](data-model.md) for schema fields and [ui-and-viewmodels.md](ui-and-viewmodels.md) for binding overview.
+- **Quality-scaled decode sizes (`ui.CoverThumbDimensions`)**:
+  - `CoverQualityNone` (0): no grid/list covers decoded (detail drawer still decodes 180×270 when opened)
+  - `CoverQualityLow` (1, default): **165×240** RGBA thumbnails
+  - `CoverQualityHigh` (2): **240×348** RGBA thumbnails
+  - Detail drawer: **180×270** RGBA
+  - Console Mode blurred hero backdrop (`ensureConsoleHeroBackdrop`): **96×144** RGBA (~55 KB RAM) upscaled with `paint.FilterLinear`
+- **Bounded decode concurrency**: `App.decodeSem` caps concurrent background cover decodes to **2 goroutines**.
+- **Active-window pruning**:
+  - Desktop Mode (`pruneCoverOpsLocked`): retains `paint.ImageOp` entries only for games on the **current page** plus the currently selected detail-drawer game.
+  - Console Mode (`pruneConsoleCoverOpsLocked`): retains only the visible carousel window (`visibleCarouselSlot + 2` items around the focused card).
+- **Post-load memory trim**: When `loadingImg` drains to 0, `releasePostSyncMemory()` releases idle buffers.
+- `covers.LRUCache` (`internal/covers/cache.go`) also provides a reusable mutex-protected bounded RGBA LRU cache for tests and tooling.
+
+---
+
+## Related documents
+
+- [platform-integrations.md](platform-integrations.md) — per-storefront cover sources
+- [ui-and-viewmodels.md](ui-and-viewmodels.md) — Gio UI pagination, cards, and Console Mode rendering
+- [storage-and-settings.md](storage-and-settings.md) — `%LocalAppData%\OpenGameHUB\covers\` and `library.db`
+- [performance-profiling.md](performance-profiling.md) — memory budgets and profiling tools
