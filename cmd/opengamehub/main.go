@@ -9,7 +9,9 @@ import (
 
 	"gioui.org/app"
 
+	"github.com/Davidjc13/OpenGameHUB/internal/legacy"
 	"github.com/Davidjc13/OpenGameHUB/internal/logging"
+	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 	"github.com/Davidjc13/OpenGameHUB/internal/ui"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
@@ -69,6 +71,16 @@ func main() {
 
 	// Remove any orphaned WebView2 AuthProfile directories left behind by a previous crash
 	services.Auth.CleanupOrphanedProfiles()
+
+	// After an in-place update from the legacy C# build, drop the files only it used
+	// (legendary.exe, the Battle.net WebView2 profile). User data is never touched.
+	removed, cleanupErr := legacy.RemoveCSharpArtifacts(storage.AppDataDir())
+	for _, p := range removed {
+		logging.Infof("removed legacy C# artifact: %s", p)
+	}
+	if cleanupErr != nil {
+		logging.Warnf("could not remove some legacy C# artifacts: %v", cleanupErr)
+	}
 
 	gui := ui.NewApp(services)
 	gui.LoadInitial()

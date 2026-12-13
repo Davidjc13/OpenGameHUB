@@ -54,6 +54,7 @@ Type: files; Name: "{app}\tools\legendary.exe"; Check: IsLegacyDotNetInstall
 Type: filesandordirs; Name: "{app}\tools\bridge"; Check: IsLegacyDotNetInstall
 Type: filesandordirs; Name: "{app}\Assets"; Check: IsLegacyDotNetInstall
 Type: filesandordirs; Name: "{app}\runtimes"; Check: IsLegacyDotNetInstall
+Type: filesandordirs; Name: "{app}\OpenGameHUB.exe.WebView2"; Check: IsLegacyDotNetInstall
 ; .NET satellite resource folders
 Type: filesandordirs; Name: "{app}\cs"; Check: IsLegacyDotNetInstall
 Type: filesandordirs; Name: "{app}\de"; Check: IsLegacyDotNetInstall
