@@ -44,9 +44,13 @@ GET https://api.github.com/repos/Davidjc13/OpenGameHUB/releases?per_page=30
 
 `internal/updates/updater.go`:
 
-- Strips optional leading `v`, parses optional channel prefix (`alpha-`, `beta-`, `rc-`, or stable) and `major.minor[.patch]` integers.
-- Compares `(major, minor, patch)` numerically, then channel order: `alpha (0) < beta (1) < rc (2) < stable (3)`.
-- Non-semver strings such as `dev` sort lower than any valid release tag so developers can test updates manually from Settings.
+It matches the legacy C# `ReleaseVersionComparer` exactly, so the C# app and the Go app always pick the same latest release (this is what lets C# installs update themselves to Go):
+
+- Optional channel prefix `alpha-` or `beta-` (anything else is stable). The channel decides first: `stable > beta > alpha`, so `1.0.0 > beta-9.9.9`.
+- Then the numeric version (2 to 4 components, like `System.Version`; a missing component sorts below 0, so `1.2 < 1.2.0`).
+- Then the suffix after the first `-`: no suffix beats any suffix (`beta-0.2.0 > beta-0.2.0-rc1`), numeric suffixes compare as numbers and others as case-insensitive text. Text order means `rc10 < rc9`, so release candidates stop at `rc9`.
+- If either tag cannot be parsed, both compare as case-insensitive text.
+- A `dev` (or empty) current version is always offered the latest release, like the C# `IsDevBuild` rule. The startup check is skipped for dev builds.
 
 ## Security & integrity verification
 

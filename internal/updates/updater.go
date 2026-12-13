@@ -31,69 +31,114 @@ type ReleaseInfo struct {
 	ChecksumDownloadURL string
 }
 
+// parsedVersion mirrors the C# ReleaseVersionComparer's parse result so that the
+// legacy C# app and the Go app always agree on which release is the latest.
 type parsedVersion struct {
-	major   int
-	minor   int
-	patch   int
-	channel int // 0=alpha, 1=beta, 2=rc, 3=stable
+	channel   int   // 1=alpha, 2=beta, 3=stable (C# ChannelRank)
+	parts     []int // 2 to 4 numeric components (System.Version)
+	suffix    string
+	hasSuffix bool
 }
 
-// CompareVersions compares release tags (e.g. alpha-0.0.7, beta-0.1.0, 1.0.0).
-// Returns -1 if a < b, 0 if equal, +1 if a > b.
+// CompareVersions compares release tags such as alpha-0.0.7, beta-0.1.0,
+// beta-0.2.0-rc1 and 1.0.0, returning -1, 0 or +1.
+//
+// It follows the C# ReleaseVersionComparer exactly:
+//   - the channel decides first (stable > beta > alpha);
+//   - then the numeric version, where a missing component sorts below 0
+//     (1.2 < 1.2.0), like System.Version;
+//   - then the suffix after the first '-': no suffix beats any suffix
+//     (beta-0.2.0 > beta-0.2.0-rc1), two numbers compare numerically and
+//     anything else compares as case-insensitive text (so rc10 < rc9);
+//   - if either tag cannot be parsed, both compare as case-insensitive text.
 func CompareVersions(a, b string) int {
 	pa, okA := parseVersion(a)
 	pb, okB := parseVersion(b)
-	if !okA && !okB {
-		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	if !okA || !okB {
+		return compareText(a, b)
 	}
-	if !okA {
-		return -1
+	if pa.channel != pb.channel {
+		return cmpInt(pa.channel, pb.channel)
 	}
-	if !okB {
-		return 1
+	if c := compareParts(pa.parts, pb.parts); c != 0 {
+		return c
 	}
-	if pa.major != pb.major {
-		return cmpInt(pa.major, pb.major)
-	}
-	if pa.minor != pb.minor {
-		return cmpInt(pa.minor, pb.minor)
-	}
-	if pa.patch != pb.patch {
-		return cmpInt(pa.patch, pb.patch)
-	}
-	return cmpInt(pa.channel, pb.channel)
+	return compareSuffix(pa, pb)
 }
 
 func parseVersion(tag string) (parsedVersion, bool) {
-	s := strings.ToLower(strings.TrimSpace(tag))
-	s = strings.TrimPrefix(s, "v")
+	s := strings.TrimSpace(tag)
+	if s == "" {
+		return parsedVersion{}, false
+	}
+	lower := strings.ToLower(s)
 	channel := 3
 	switch {
-	case strings.HasPrefix(s, "alpha-"):
-		channel = 0
-		s = strings.TrimPrefix(s, "alpha-")
-	case strings.HasPrefix(s, "beta-"):
+	case strings.HasPrefix(lower, "alpha-"):
 		channel = 1
-		s = strings.TrimPrefix(s, "beta-")
-	case strings.HasPrefix(s, "rc-"):
+		s = s[len("alpha-"):]
+	case strings.HasPrefix(lower, "beta-"):
 		channel = 2
-		s = strings.TrimPrefix(s, "rc-")
+		s = s[len("beta-"):]
 	}
-	parts := strings.Split(s, ".")
-	if len(parts) < 2 || len(parts) > 3 {
+
+	versionPart, suffix, hasSuffix := strings.Cut(s, "-")
+	// Go-only convenience: accept a leading "v" (v1.2.3). C# tags never use it.
+	if channel == 3 {
+		versionPart = strings.TrimPrefix(strings.TrimPrefix(versionPart, "v"), "V")
+	}
+	fields := strings.Split(versionPart, ".")
+	if len(fields) < 2 || len(fields) > 4 {
 		return parsedVersion{}, false
 	}
-	maj, err1 := strconv.Atoi(parts[0])
-	min, err2 := strconv.Atoi(parts[1])
-	pat := 0
-	var err3 error
-	if len(parts) == 3 {
-		pat, err3 = strconv.Atoi(parts[2])
+	parts := make([]int, len(fields))
+	for i, f := range fields {
+		n, err := strconv.Atoi(f)
+		if err != nil || n < 0 || strings.TrimSpace(f) != f {
+			return parsedVersion{}, false
+		}
+		parts[i] = n
 	}
-	if err1 != nil || err2 != nil || err3 != nil {
-		return parsedVersion{}, false
+	suffix = strings.TrimSpace(suffix)
+	return parsedVersion{channel: channel, parts: parts, suffix: suffix, hasSuffix: hasSuffix && suffix != ""}, true
+}
+
+func compareParts(a, b []int) int {
+	for i := 0; i < 4; i++ {
+		av, bv := -1, -1
+		if i < len(a) {
+			av = a[i]
+		}
+		if i < len(b) {
+			bv = b[i]
+		}
+		if av != bv {
+			return cmpInt(av, bv)
+		}
 	}
-	return parsedVersion{major: maj, minor: min, patch: pat, channel: channel}, true
+	return 0
+}
+
+func compareSuffix(a, b parsedVersion) int {
+	switch {
+	case !a.hasSuffix && !b.hasSuffix:
+		return 0
+	case !a.hasSuffix:
+		return 1
+	case !b.hasSuffix:
+		return -1
+	}
+	an, errA := strconv.Atoi(a.suffix)
+	bn, errB := strconv.Atoi(b.suffix)
+	if errA == nil && errB == nil {
+		return cmpInt(an, bn)
+	}
+	return compareText(a.suffix, b.suffix)
+}
+
+// compareText mirrors string.Compare(x, y, StringComparison.OrdinalIgnoreCase).
+func compareText(a, b string) int {
+	return cmpInt(strings.Compare(strings.ToUpper(a), strings.ToUpper(b)), 0)
 }
 
 func cmpInt(a, b int) int {
