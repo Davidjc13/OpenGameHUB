@@ -3,8 +3,7 @@ param(
     [switch]$SkipWingetInstall,
     [ValidateSet("All", "Publish", "Inno", "Checksum")]
     [string]$Stage = "All",
-    [switch]$SkipSign,
-    [switch]$UseGo
+    [switch]$SkipSign
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +37,26 @@ function Invoke-AuthenticodeSign([string[]]$Files) {
     }
 }
 
+function Find-Iscc {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+        "C:\ProgramData\chocolatey\bin\ISCC.exe"
+    )
+    $found = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($found) {
+        return $found
+    }
+
+    $onPath = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($onPath) {
+        return $onPath.Source
+    }
+
+    return $null
+}
+
 function Invoke-Checksum {
     $setup = Get-SetupExe
     if (-not $setup) {
@@ -51,7 +70,7 @@ function Invoke-Checksum {
 
     Write-Host ""
     Write-Host "Done: $($setup.FullName)" -ForegroundColor Green
-    Write-Host "Size: $([math]::Round($setup.Length / 1MB, 1)) MB"
+    Write-Host "Size: $([math]::Round($setup.Length / 1MB, 2)) MB"
     Write-Host "Checksum: $($setup.FullName).sha256" -ForegroundColor Green
 }
 
@@ -61,48 +80,15 @@ if ($Stage -eq "Checksum") {
 }
 
 if ($Stage -eq "All" -or $Stage -eq "Publish") {
-    & (Join-Path $root "generate-icon.ps1")
+    $goVersion = if ($AppVersion) { $AppVersion } else { "dev" }
+    $publishDir = Join-Path $root "publish\win-x64"
 
-    # Optional: bundle legendary.exe for offline installs (run scripts/fetch-legendary.ps1 first)
-    try {
-        & (Join-Path $root "scripts\fetch-legendary.ps1")
-    } catch {
-        Write-Host "Could not download legendary.exe (offline build will download it on first run)." -ForegroundColor Yellow
-    }
+    & (Join-Path $root "publish-go.ps1") -AppVersion $goVersion -OutputDir $publishDir
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    if ($UseGo) {
-        $goVersion = if ($AppVersion) { $AppVersion } else { "dev" }
-        & (Join-Path $root "publish-go.ps1") -AppVersion $goVersion -OutputDir (Join-Path $root "publish\win-x64-go")
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        $appExe = Join-Path $root "publish\win-x64-go\OpenGameHUB.exe"
-        Invoke-AuthenticodeSign -Files @($appExe)
-    } else {
-        Write-Host "Publishing OpenGameHUB (Release, win-x64, self-contained)..." -ForegroundColor Cyan
-        $publishArgs = @(
-            "publish", "OpenGameHUB.csproj",
-            "-c", "Release",
-            "-r", "win-x64",
-            "--self-contained", "true",
-            "-p:PublishSingleFile=false",
-            "-o", "./publish/win-x64-release"
-        )
-        if ($AppVersion) {
-            $publishArgs += "-p:InformationalVersion=$AppVersion"
-            if ($AppVersion -match '(\d+\.\d+\.\d+)') {
-                $semver = $Matches[1]
-                $publishArgs += "-p:Version=$semver"
-                $publishArgs += "-p:AssemblyVersion=$semver.0"
-                $publishArgs += "-p:FileVersion=$semver.0"
-            }
-        }
-        dotnet @publishArgs
-
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        $appExe = Join-Path $root "publish\win-x64-release\OpenGameHUB.exe"
-        Invoke-AuthenticodeSign -Files @($appExe)
-    }
+    $appExe = Join-Path $publishDir "OpenGameHUB.exe"
+    $authExe = Join-Path $publishDir "tools\auth\ogh-auth.exe"
+    Invoke-AuthenticodeSign -Files @($appExe, $authExe)
 }
 
 if ($Stage -eq "Publish") {
@@ -113,33 +99,22 @@ if ($Stage -ne "All" -and $Stage -ne "Inno") {
     Write-Error "Unsupported stage: $Stage"
 }
 
-$iscc = @(
-    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$iscc = Find-Iscc
 
 if (-not $iscc -and -not $SkipWingetInstall) {
     Write-Host "Inno Setup 6 not found. Installing via winget..." -ForegroundColor Yellow
     winget install --id JRSoftware.InnoSetup -e --accept-package-agreements --accept-source-agreements
 
-    $iscc = @(
-        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $iscc = Find-Iscc
 }
 
 if (-not $iscc) {
     Write-Error "Inno Setup compiler (ISCC.exe) not found. Install from https://jrsoftware.org/isinfo.php"
 }
 
-$isccArgs = @()
+$isccArgs = @("/DMySourceDir=..\publish\win-x64")
 if ($AppVersion) {
     $isccArgs += "/DMyAppVersion=$AppVersion"
-}
-if ($UseGo) {
-    $isccArgs += "/DMySourceDir=..\publish\win-x64-go"
 }
 $isccArgs += ".\installer\OpenGameHUB.iss"
 

@@ -16,16 +16,16 @@ const (
 )
 
 type Snapshot struct {
-	Available   bool
-	Title       string
-	Artist      string
-	IsPlaying   bool
-	SourceApp   string
-	Volume      int  // 0..100
-	Muted       bool
-	CanVolume   bool
-	OSDVisible  bool
-	OSDText     string
+	Available  bool
+	Title      string
+	Artist     string
+	IsPlaying  bool
+	SourceApp  string
+	Volume     int // 0..100
+	Muted      bool
+	CanVolume  bool
+	OSDVisible bool
+	OSDText    string
 }
 
 type VolumeBackend interface {
@@ -122,6 +122,12 @@ func NewController(vol VolumeBackend, transport TransportBackend, onChange func(
 		transport: transport,
 		onChange:  onChange,
 	}
+}
+
+func (c *Controller) SetOnChange(fn func()) {
+	c.mu.Lock()
+	c.onChange = fn
+	c.mu.Unlock()
 }
 
 func (c *Controller) Start() {

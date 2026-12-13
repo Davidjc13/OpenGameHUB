@@ -245,25 +245,25 @@ func writeCOFF(outPath string, rsrc []byte, relocOffsets []uint32) error {
 
 	// COFF File Header (20 bytes)
 	_ = binary.Write(&out, binary.LittleEndian, uint16(imageFileMachineAMD64))
-	_ = binary.Write(&out, binary.LittleEndian, uint16(1))         // NumberOfSections
-	_ = binary.Write(&out, binary.LittleEndian, uint32(0))         // TimeDateStamp
-	_ = binary.Write(&out, binary.LittleEndian, symTabPtr)         // PointerToSymbolTable
-	_ = binary.Write(&out, binary.LittleEndian, uint32(1))         // NumberOfSymbols
-	_ = binary.Write(&out, binary.LittleEndian, uint16(0))         // SizeOfOptionalHeader
-	_ = binary.Write(&out, binary.LittleEndian, uint16(0))         // Characteristics
+	_ = binary.Write(&out, binary.LittleEndian, uint16(1)) // NumberOfSections
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0)) // TimeDateStamp
+	_ = binary.Write(&out, binary.LittleEndian, symTabPtr) // PointerToSymbolTable
+	_ = binary.Write(&out, binary.LittleEndian, uint32(1)) // NumberOfSymbols
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0)) // SizeOfOptionalHeader
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0)) // Characteristics
 
 	// Section Header ".rsrc" (40 bytes)
 	var name [8]byte
 	copy(name[:], ".rsrc")
 	out.Write(name[:])
-	_ = binary.Write(&out, binary.LittleEndian, uint32(0))                          // VirtualSize
-	_ = binary.Write(&out, binary.LittleEndian, uint32(0))                          // VirtualAddress
-	_ = binary.Write(&out, binary.LittleEndian, uint32(len(rsrc)))                  // SizeOfRawData
-	_ = binary.Write(&out, binary.LittleEndian, rawDataPtr)                         // PointerToRawData
-	_ = binary.Write(&out, binary.LittleEndian, relocPtr)                           // PointerToRelocations
-	_ = binary.Write(&out, binary.LittleEndian, uint32(0))                          // PointerToLinenumbers
-	_ = binary.Write(&out, binary.LittleEndian, uint16(len(relocOffsets)))          // NumberOfRelocations
-	_ = binary.Write(&out, binary.LittleEndian, uint16(0))                          // NumberOfLinenumbers
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))                 // VirtualSize
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))                 // VirtualAddress
+	_ = binary.Write(&out, binary.LittleEndian, uint32(len(rsrc)))         // SizeOfRawData
+	_ = binary.Write(&out, binary.LittleEndian, rawDataPtr)                // PointerToRawData
+	_ = binary.Write(&out, binary.LittleEndian, relocPtr)                  // PointerToRelocations
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))                 // PointerToLinenumbers
+	_ = binary.Write(&out, binary.LittleEndian, uint16(len(relocOffsets))) // NumberOfRelocations
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0))                 // NumberOfLinenumbers
 	_ = binary.Write(&out, binary.LittleEndian, uint32(scnCntInitData|scnMemRead|scnAlign4Bytes))
 
 	// Section raw data

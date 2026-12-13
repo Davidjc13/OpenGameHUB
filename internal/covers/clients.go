@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
-	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
 )
 
 var (
@@ -162,7 +162,7 @@ func SearchSteamStoreCovers(ctx context.Context, client *http.Client, title stri
 
 	add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + idStr + "/library_600x900.jpg")
 	add("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + idStr + "/header.jpg")
-	for _, u := range steam.FetchStoreCoverURLs(ctx, client, idStr) {
+	for _, u := range fetchSteamStoreAppDetailsCoverURLs(ctx, client, idStr) {
 		add(u)
 	}
 	if tiny := strings.TrimSpace(best.TinyImage); tiny != "" {
@@ -171,6 +171,79 @@ func SearchSteamStoreCovers(ctx context.Context, client *http.Client, title stri
 		}
 		add(tiny)
 	}
+	return urls
+}
+
+// fetchSteamStoreAppDetailsCoverURLs queries Steam's public Store appdetails endpoint
+// for cover artwork URLs (header_image, background_raw, capsule_image) without depending
+// on internal/providers/steam.
+func fetchSteamStoreAppDetailsCoverURLs(ctx context.Context, client *http.Client, appID string) []string {
+	if !isNumericSteamAppID(appID) || client == nil {
+		return nil
+	}
+	id := strings.TrimSpace(appID)
+	endpoint := "https://store.steampowered.com/api/appdetails?appids=" + id + "&l=english&filters=basic"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "OpenGameHUB/1.0")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil || len(body) == 0 {
+		return nil
+	}
+
+	var payload map[string]struct {
+		Success bool            `json:"success"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return nil
+	}
+	entry, ok := payload[id]
+	if !ok || !entry.Success || len(entry.Data) == 0 {
+		return nil
+	}
+
+	var data struct {
+		HeaderImage   string `json:"header_image"`
+		BackgroundRaw string `json:"background_raw"`
+		CapsuleImage  string `json:"capsule_image"`
+	}
+	if json.Unmarshal(entry.Data, &data) != nil {
+		return nil
+	}
+
+	var urls []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		u := normalizeHTTPSURL(raw)
+		if u == "" {
+			return
+		}
+		if idx := strings.IndexByte(u, '?'); idx >= 0 {
+			u = u[:idx]
+		}
+		key := strings.ToLower(u)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		urls = append(urls, u)
+	}
+	add(data.HeaderImage)
+	add(data.BackgroundRaw)
+	add(data.CapsuleImage)
 	return urls
 }
 

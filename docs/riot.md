@@ -1,16 +1,10 @@
 # Riot Games (Riot Client)
 
-## Why no public library API
+## Overview
 
-Riot does not expose a third-party REST API for "games I own" like Steam's Web API. Practical options on Windows:
+Riot Games does not publish a third-party REST API for a user's installed or owned PC library. OpenGameHUB discovers installed and installable Riot titles **100% natively in pure Go (`CGO_ENABLED=0`)** by reading Riot Client's local JSON and YAML metadata under `%ProgramData%\Riot Games\` combined with the built-in catalog of live Riot titles.
 
-1. **GameLib** — detects Riot Client and installed products when metadata is complete
-2. **Local metadata** — `%ProgramData%\Riot Games\Metadata\` with per-product YAML settings
-3. **Known catalog** — fixed list of live games (LoL, VALORANT, TFT, LoR, 2XKO)
-
-OpenGameHUB combines GameLib's installed scan with **`RiotCloudLibraryProvider`**, which lists **owned but not installed** titles when Riot Client is present. Install and launch go through **`RiotLauncherClient`** (`Providers/Riot/RiotLauncherClient.cs`), which closes any open Riot Client UI, then runs `RiotClientServices.exe` with `--launch-product` / `--skip-to-install` flags.
-
-There is **no Riot account linking** in OpenGameHUB — the user must already use Riot Client on the same PC.
+There is **no Riot account linking** in OpenGameHUB — launch and install delegate directly to the locally installed `RiotClientServices.exe`.
 
 ---
 
@@ -18,232 +12,91 @@ There is **no Riot account linking** in OpenGameHUB — the user must already us
 
 | File | Role |
 |------|------|
-| `Services/Riot/RiotCatalogReader.cs` | Find Riot Client, read catalog, detect installs |
-| `Services/LibraryProviders/RiotCloudLibraryProvider.cs` | `ICloudLibraryProvider` for uninstalled catalog entries |
-| `Services/RiotCoverClient.cs` | Static IGDB cover URLs for Riot titles |
-| `Services/GameEntryFilter.cs` | Filters bogus metadata folder names |
-| `Services/GameLibraryService.cs` | Registers provider, dedup key `riot:catalog:` |
-
-GameLib's `LauncherManager` still contributes **installed** Riot games when it can parse them; the cloud provider fills gaps for uninstallable-but-owned entries.
+| `internal/providers/riot/installed.go` | `ScanInstalled` / `ScanInstalledFromDir`: parses `%ProgramData%\Riot Games\Metadata\*.live\*.product_settings.yaml` using `gopkg.in/yaml.v3` |
+| `internal/providers/riot/riot.go` | `FindClientServicesExecutable`, `IsLauncherInstalled`, `ReadLibraryEntries`, `ScanCloudGames`, `GetCoverURLs`, `EnrichCatalogCoverURLs` |
+| `internal/providers/riot/adapter.go` | Clean Architecture adapters implementing `application.InstalledScanner`, `application.CloudLibraryProvider`, and `application.PostScanEnricher` (`CoverEnricher`) |
+| `internal/providers/cover_sources.go` | `RiotCoverSource` (`application.CoverSource` named `"riot-catalog"`) |
 
 ---
 
-## Finding Riot Client
+## Finding Riot Client (`FindClientServicesExecutable`)
 
-`RiotCatalogReader.FindClientServicesExecutable()` searches in order:
+Searches in order:
 
-1. **`RiotClientInstalls.json`** — `%ProgramData%\Riot Games\RiotClientInstalls.json` → `associated_client` paths ending in `RiotClientServices.exe`
-2. **Registry** — `riotclient\shell\open\command` under `HKCR` and `HKLM`
-3. **Default paths** — `C:\`, `D:\`, `E:\` `Riot Games\Riot Client\RiotClientServices.exe`
+1. **`%ProgramData%\Riot Games\RiotClientInstalls.json`**: Checks `rc_live`, `rc_default`, `rc_beta`, and all paths under `associated_client`.
+2. **Standard installation directories**:
+   - `C:\Riot Games\Riot Client\RiotClientServices.exe`
+   - `C:\Program Files\Riot Games\Riot Client\RiotClientServices.exe`
+   - `C:\Program Files (x86)\Riot Games\Riot Client\RiotClientServices.exe`
 
-`IsLauncherInstalled()` is true when any candidate exists. `IsAvailable()` on the cloud provider uses the same check.
-
----
-
-## Catalog: known products + metadata discovery
-
-### Built-in catalog
-
-| `productId` | Display title |
-|-------------|---------------|
-| `league_of_legends` | League of Legends |
-| `valorant` | VALORANT |
-| `bacon` | Legends of Runeterra |
-| `lion` | 2XKO |
-| `tft` | Teamfight Tactics |
-
-### Metadata folders
-
-Riot stores per-product data under:
-
-```
-%ProgramData%\Riot Games\Metadata\{product}.{patchline}\
-  {product}.{patchline}.product_settings.yaml
-```
-
-`DiscoverMetadataProducts()` scans directory names matching:
-
-```
-^(?<product>[a-z0-9_]+)\.(?<patchline>[a-z0-9_]+)$
-```
-
-Rules:
-
-| Rule | Reason |
-|------|--------|
-| Only patchline **`live`** | Avoid PBE/test entries in the library |
-| Alias `teamfighttactics` → `tft` | Riot sometimes uses long folder names |
-| Exclude `riot_client`, `riotclient` | Not games |
-| Merge with known catalog | Known titles win for display names; unknown products get title-cased slug |
-
-**Important:** folders like `league_of_legends.live.game_patch` do **not** match the regex (more than one dot segment in the product part), so they are ignored.
+`IsLauncherInstalled()` returns `true` when any candidate executable exists on disk, which also gates `riot.CloudProvider.IsAvailable`.
 
 ---
 
-## Installed detection
+## Installed games (`riot.InstalledScanner`)
 
-`IsProductInstalled(productId, patchline)` reads:
+`ScanInstalled()` enumerates directories inside `%ProgramData%\Riot Games\Metadata\`:
 
-```
-%ProgramData%\Riot Games\Metadata\{product}.{patchline}\{product}.{patchline}.product_settings.yaml
-```
-
-Looks for `product_install_full_path` (YAML). Install counts only if the path exists on disk.
-
-Fallback: line-by-line scan for `product_install_full_path:` if YAML deserialization fails.
-
----
-
-## Cloud library: `RiotCloudLibraryProvider`
-
-Registered in `GameLibraryService` alongside Steam, Epic, Ubisoft, EA, GOG.
-
-### Availability
-
-| Condition | Result |
-|-----------|--------|
-| `RiotClientServices.exe` found | Provider active |
-| Not installed | Skipped silently |
-
-### `GetUninstalledLibraryGames`
-
-For each `RiotCatalogEntry` from `ReadLibraryEntries()`:
-
-1. Skip if an installed Riot game in the current list **matches** (`MatchesInstalledGame`)
-2. Skip if `IsProductInstalled` says the product is on disk
-3. Create cloud entry with install launch spec
-
-### Stable IDs
-
-```
-riot:catalog:{productId}@{patchline}
-```
-
-Example: `riot:catalog:valorant@live`
-
-`PlatformGameId` = `productId` (e.g. `valorant`).
-
-### `LaunchSpec`
-
-```
-Kind: launcher-args
-Value: {RiotClientServices.exe}|--launch-product={productId} --launch-patchline={patchline} --skip-to-install
-```
-
-### Matching installed vs cloud
-
-`MatchesInstalledGame` checks in order:
-
-1. `PlatformGameId` equals `productId`
-2. `--launch-product=` slug in existing game's `LaunchSpec`
-3. Normalized title equality
+1. Matches directory names against `^([a-z0-9_]+)\.([a-z0-9_]+)$` (case-insensitive). Multi-dot patch folders such as `league_of_legends.live.game_patch` are ignored automatically.
+2. Keeps only the **`live`** patchline and excludes `riot_client` / `riotclient`.
+3. Reads `{dir}\{dir}.product_settings.yaml` and unmarshals `product_install_full_path`.
+4. Verifies the install directory exists on disk (`domain.NormalizeInstallPath`) and deduplicates by normalized path.
+5. Normalizes `teamfighttactics` → `tft`, resolves canonical display title from `knownProducts` (falling back to title-cased slug), and builds:
+   - **Stable ID**: `riot:path:{sha256(normalizedInstallPath)[:16]}`
+   - **PlatformGameId**: canonical product ID (e.g. `valorant`, `league_of_legends`, `tft`)
+   - **LaunchSpec**: `launcher-args` → `{RiotClientServices.exe}|--launch-product={prod} --launch-patchline=live` (or direct executable fallback if `RiotClientServices.exe` is missing)
+   - **CatalogCoverUrl**: primary IGDB cover URL from `GetCoverURLs`
 
 ---
 
-## Install and launch
+## Cloud catalog (`riot.CloudProvider`)
 
-### Install (not installed game)
+`ReadLibraryEntries()` merges the built-in live Riot catalog with any extra `{product}.live` directories discovered in `%ProgramData%\Riot Games\Metadata\`:
 
-Primary path — `GetInstallLaunchAttempts`:
+| `ProductID` | Display title | Patchline |
+|-------------|---------------|-----------|
+| `league_of_legends` | League of Legends | `live` |
+| `valorant` | VALORANT | `live` |
+| `bacon` | Legends of Runeterra | `live` |
+| `lion` | 2XKO | `live` |
+| `tft` | Teamfight Tactics | `live` |
 
-```text
-RiotClientServices.exe --launch-product={id} --launch-patchline=live --skip-to-install
-```
+For each catalog entry, `ScanCloudGames`:
 
-Fallbacks in the same chain:
-
-- Same without `--skip-to-install` (opens product in client)
-- Original `LaunchSpec` from the catalog entry
-
-`GameLibraryService.LaunchGame` tries each `Action` until one succeeds.
-
-### Play (installed via GameLib)
-
-GameLib-generated `LaunchSpec` typically uses `launcher-args` without `--skip-to-install`. OpenGameHUB does not special-case Riot in `MainWindowViewModel` (unlike Epic's protocol install flow).
-
----
-
-## Filtering junk entries (`GameEntryFilter`)
-
-Riot metadata can produce phantom library rows. Excluded when `platform == Riot`:
-
-| Condition | Example |
-|-----------|---------|
-| `PlatformGameId` contains `.` | `league_of_legends.live` |
-| Title contains `.live`, `.pbe`, `.game_patch` | Folder names surfaced as titles |
-
-Combined with strict metadata folder regex, this removes duplicate "League of Legends.live" style ghosts.
+1. Skips the entry if `isProductInstalled` finds an existing `product_install_full_path` in its `.product_settings.yaml`.
+2. Skips the entry if `matchesAnyInstalled` matches an already-installed Riot game by `PlatformGameId`, `--launch-product=` flag inside `LaunchSpec.Value`, or normalized title.
+3. Emits an uninstalled `UnifiedGame`:
+   - **Stable ID**: `riot:catalog:{productId}@{patchline}` (e.g. `riot:catalog:valorant@live`)
+   - **PlatformGameId**: `{productId}`
+   - **LaunchSpec**: `launcher-args` → `{RiotClientServices.exe}|--launch-product={productId} --launch-patchline={patchline} --skip-to-install`
 
 ---
 
-## Covers: `RiotCoverClient`
+## Covers (`riot.GetCoverURLs`, `riot.CoverEnricher`, `providers.RiotCoverSource`)
 
-Riot games rarely have Steam AppIds. `MetadataService` calls `RiotCoverClient` late in the cascade.
+Because Riot titles are not listed on Steam, OpenGameHUB maps product slugs (extracted from `--launch-product=`, `PlatformGameId`, or normalized title) to public IGDB `t_cover_big` image IDs (no IGDB API key required):
 
-### Product slug detection
+| Product ID / Title | IGDB image IDs |
+|--------------------|----------------|
+| `league_of_legends` / League of Legends | `co49wj`, `cobpn7` |
+| `valorant` / VALORANT | `cobtjo` |
+| `bacon` / Legends of Runeterra | `co3wnv` |
+| `tft` / Teamfight Tactics | `co8jux` |
+| `lion` / 2XKO | `cobwkh` |
 
-Parses `--launch-product={slug}` from `LaunchSpec` when `Kind == launcher-args"`.
-
-### Static IGDB image IDs
-
-Maps slug or normalized title → IGDB `t_cover_big` URLs, e.g.:
-
-| Product / title | IGDB image IDs |
-|-----------------|----------------|
-| `league_of_legends` | `co49wj`, `cobpn7` |
-| `valorant` | `cobtjo` |
-| `bacon` (LoR) | `co3wnv` |
-| `tft` | `co8jux` |
-| `lion` (2XKO) | `cobwkh` |
-
-Then falls back to Wikipedia and Steam store search like other platforms.
-
-**No Riot CDN integration** — covers are community IGDB assets or search results.
-
-See [metadata-and-covers.md](metadata-and-covers.md) for the full cover pipeline and custom cover behavior.
+`riot.CoverEnricher` fills `CatalogCoverUrl` during post-scan enrichment, and `providers.RiotCoverSource` (`"riot-catalog"`) supplies ordered fallback URLs inside `covers.MetadataService`. Unknown/future Riot titles fall through to IGDB/SteamGridDB (if configured), Steam Store search, and Wikipedia.
 
 ---
 
-## Deduplication
+## Deduplication and filtering
 
-In `GameLibraryService.GetDedupKey`, cloud Riot entries are keyed by full `id` (same pattern as EA/Ubisoft catalog IDs) so they do not collapse with GameLib path-based installed rows incorrectly.
-
-Platform priority in `PickPreferredDuplicate` assigns Riot weight **80** (same tier as other launcher-backed platforms).
-
----
-
-## UI and localization
-
-After refresh, status bar may append:
-
-- EN: ` · Riot library via Riot Client`
-- ES: ` · Biblioteca Riot vía Riot Client`
-
-Progress during scan: `SyncingRiotLibrary` / `Sincronizando biblioteca de Riot...`
-
-Error string: `RiotClientNotInstalled` if the provider throws during scan (client removed mid-session).
+- **Platform priority**: `domain.PlatformRiot.Priority() == 100` (highest priority) so native Riot installs always win over Epic Games wrapper listings (`domain.FilterEpicWrappers`).
+- **Exclusion filter (`internal/domain/filter.go`)**: Filters out phantom Riot metadata entries containing `.live`, `.pbe`, or `.game_patch`.
 
 ---
 
-## Data flow (summary)
+## Related documents
 
-```
-RefreshLibraryAsync
-  └─ ScanAllGames
-       ├─ GameLib → installed Riot games (if any)
-       └─ RiotCloudLibraryProvider.GetUninstalledLibraryGames
-            ├─ RiotCatalogReader.ReadLibraryEntries()
-            ├─ filter installed / duplicates
-            └─ LaunchSpec → RiotClientServices.exe + --skip-to-install
-
-DeduplicateGames → SyncScannedGames → MetadataService.ReconcileCachedCovers
-  └─ EnrichCoversAsync → RiotCoverClient for Riot titles
-```
-
----
-
-## Legal note
-
-OpenGameHUB is not affiliated with Riot Games. It launches the official Riot Client; it does not modify game files or bypass Riot's install flow.
-
-See [platform-integrations.md](platform-integrations.md) for the cross-platform summary table.
+- [platform-integrations.md](platform-integrations.md) — cross-platform summary
+- [cloud-providers.md](cloud-providers.md) — `InstalledScanner`, `CloudLibraryProvider`, and `PostScanEnricher` ports
+- [metadata-and-covers.md](metadata-and-covers.md) — cover cascade and `CoverSource` adapters

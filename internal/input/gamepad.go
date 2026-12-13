@@ -71,13 +71,13 @@ func (r *RepeatState) Reset() {
 }
 
 const (
-	StickDeadzone    int16 = 12000
-	TriggerFloor     byte  = 30
-	InitialRepeat          = 420 * time.Millisecond
-	RepeatInterval         = 140 * time.Millisecond
-	MediaHoldTime          = 350 * time.Millisecond
-	InteractivePoll        = 33 * time.Millisecond
-	IdlePoll               = 400 * time.Millisecond
+	StickDeadzone   int16 = 12000
+	TriggerFloor    byte  = 30
+	InitialRepeat         = 420 * time.Millisecond
+	RepeatInterval        = 140 * time.Millisecond
+	MediaHoldTime         = 350 * time.Millisecond
+	InteractivePoll       = 33 * time.Millisecond
+	IdlePoll              = 400 * time.Millisecond
 )
 
 // CollectGamepadInputs diffs previous vs current snapshots and applies stick deadzone + repeat.
@@ -202,14 +202,14 @@ func HasGamepadActivity(prev, cur GamepadButtons) bool {
 // MediaGuideInput tracks holding X (350ms) to open the Console Media Guide overlay,
 // tapping X for Play/Pause, LT/RT for volume, and Back/Start for Search.
 type MediaGuideInput struct {
-	triggerRepeat      RepeatState
-	xHeld              time.Duration
-	xDown              bool
-	openedThisPress    bool
-	ignoreXUntilUp     bool
-	IsGuideOpen        bool
-	IsCharging         bool
-	HoldProgress       float64
+	triggerRepeat   RepeatState
+	xHeld           time.Duration
+	xDown           bool
+	openedThisPress bool
+	ignoreXUntilUp  bool
+	IsGuideOpen     bool
+	IsCharging      bool
+	HoldProgress    float64
 }
 
 func (m *MediaGuideInput) Reset() {

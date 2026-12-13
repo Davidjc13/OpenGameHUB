@@ -4,7 +4,6 @@ import (
 	"image/color"
 
 	"gioui.org/unit"
-	"golang.org/x/sys/windows/registry"
 
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 )
@@ -51,16 +50,16 @@ type ThemePalette struct {
 	Danger       color.NRGBA
 
 	// Typography hierarchy
-	Text          color.NRGBA // ColorTextPrimary
-	Muted         color.NRGBA // ColorTextSecondary
-	TextTertiary  color.NRGBA // ColorTextTertiary
-	TextMuted     color.NRGBA // ColorTextMuted
-	TextLabel     color.NRGBA // ColorTextLabel
-	TextSidebar   color.NRGBA // ColorTextSidebar
-	TextStatus    color.NRGBA // ColorTextStatus
-	TextBanner    color.NRGBA // ColorTextBanner
-	TextDev       color.NRGBA // ColorTextDev
-	TextOnCover   color.NRGBA // ColorTextOnCover (#FFFFFF)
+	Text         color.NRGBA // ColorTextPrimary
+	Muted        color.NRGBA // ColorTextSecondary
+	TextTertiary color.NRGBA // ColorTextTertiary
+	TextMuted    color.NRGBA // ColorTextMuted
+	TextLabel    color.NRGBA // ColorTextLabel
+	TextSidebar  color.NRGBA // ColorTextSidebar
+	TextStatus   color.NRGBA // ColorTextStatus
+	TextBanner   color.NRGBA // ColorTextBanner
+	TextDev      color.NRGBA // ColorTextDev
+	TextOnCover  color.NRGBA // ColorTextOnCover (#FFFFFF)
 }
 
 var DarkPalette = ThemePalette{
@@ -135,35 +134,25 @@ var LightPalette = ThemePalette{
 	TextOnCover:  rgb(0xFF, 0xFF, 0xFF),
 }
 
-func rgb(r, g, b uint8) color.NRGBA         { return color.NRGBA{R: r, G: g, B: b, A: 255} }
-func rgba(r, g, b, a uint8) color.NRGBA     { return color.NRGBA{R: r, G: g, B: b, A: a} }
+func rgb(r, g, b uint8) color.NRGBA     { return color.NRGBA{R: r, G: g, B: b, A: 255} }
+func rgba(r, g, b, a uint8) color.NRGBA { return color.NRGBA{R: r, G: g, B: b, A: a} }
 
 func ResolvePalette(mode domain.ThemeMode) ThemePalette {
+	return ResolvePaletteWithSystem(mode, false)
+}
+
+func ResolvePaletteWithSystem(mode domain.ThemeMode, systemLight bool) ThemePalette {
 	switch mode {
 	case domain.ThemeLight:
 		return LightPalette
 	case domain.ThemeDark:
 		return DarkPalette
 	default:
-		if IsWindowsLightTheme() {
+		if systemLight {
 			return LightPalette
 		}
 		return DarkPalette
 	}
-}
-
-func IsWindowsLightTheme() bool {
-	k, err := registry.OpenKey(
-		registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`,
-		registry.QUERY_VALUE,
-	)
-	if err != nil {
-		return false
-	}
-	defer k.Close()
-	val, _, err := k.GetIntegerValue("AppsUseLightTheme")
-	return err == nil && val == 1
 }
 
 // PlatformColor matches C# PlatformBrushes.For 1:1.

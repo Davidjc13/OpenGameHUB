@@ -1,170 +1,169 @@
-# Cloud library providers
+# Cloud library providers & storefront contracts
 
-## Interface
+OpenGameHUB separates storefront discovery from business orchestration using Clean Architecture ports in `internal/application/ports.go`. All 9 storefronts implement these contracts in pure Go and are assembled once in `internal/providers/registry.go`.
 
-File: `Services/LibraryProviders/ICloudLibraryProvider.cs`
+---
 
-```csharp
-public interface ICloudLibraryProvider
-{
-    Platform Platform { get; }
-    bool IsAvailable();
-    IReadOnlyList<UnifiedGame> GetUninstalledLibraryGames(
-        IReadOnlyList<UnifiedGame> currentGames, CancellationToken cancellationToken = default);
-    IEnumerable<Action> GetInstallLaunchAttempts(UnifiedGame game);
+## Core storefront ports (`internal/application/ports.go`)
+
+```go
+// InstalledScanner discovers locally installed games for a single platform (OCP/DIP).
+type InstalledScanner interface {
+    Platform() domain.Platform
+    ScanInstalled(ctx context.Context) ([]domain.UnifiedGame, error)
+}
+
+// CloudLibraryProvider fetches owned/catalog games for a single platform (OCP/DIP).
+type CloudLibraryProvider interface {
+    Platform() domain.Platform
+    IsAvailable(settings domain.AppSettings) bool
+    FetchCloudGames(ctx context.Context, settings domain.AppSettings, installed []domain.UnifiedGame) ([]domain.UnifiedGame, error)
+}
+
+// PostScanEnricher enriches merged games with platform metadata (playtime, catalog cover URLs, etc.).
+type PostScanEnricher interface {
+    Enrich(ctx context.Context, settings domain.AppSettings, games []domain.UnifiedGame) []domain.UnifiedGame
+}
+
+// LaunchTargetResolver optionally resolves an on-demand launch/install spec prior to launching.
+type LaunchTargetResolver interface {
+    Platform() domain.Platform
+    ResolveLaunchTarget(ctx context.Context, game domain.UnifiedGame) (domain.LaunchSpec, bool)
 }
 ```
 
 ### Responsibilities
 
-| Method | What it does |
-|--------|--------------|
-| `IsAvailable()` | Can we try this integration now? (credentials, cache, legendary, etc.) |
-| `GetUninstalledLibraryGames` | Adds **not installed** entries the user owns on that store |
-| `GetInstallLaunchAttempts` | Sequence of actions to install a specific game (fallbacks) |
-
-**Why `Action` and not async:** launch is synchronous (`Process.Start`); the attempt chain in `LaunchGame` runs until the first success.
-
-## Registration in `GameLibraryService`
-
-In the constructor:
-
-```csharp
-_cloudProviders = [
-    _steamCloudProvider,
-    _epicCloudProvider,
-    new UbisoftCloudLibraryProvider(),
-    new EaCloudLibraryProvider(),
-    new RiotCloudLibraryProvider(),
-    new GogCloudLibraryProvider(),
-    _xboxCloudProvider
-];
-```
-
-Iteration order in `ScanAllGames`: Steam → Epic → Ubisoft → EA → Riot → GOG → Xbox (each if `IsAvailable()`).
-
-Xbox library titles are **pre-fetched** in `RefreshLibraryAsync` (`LoadLibraryAsync`) when the user is authenticated, similar to Steam's `SetOwnedGames`.
-
-Errors: empty `try/catch` per provider — **silent failure** so the full scan is not broken.
+| Contract | Purpose |
+|----------|---------|
+| `InstalledScanner` | Scans local disk, registry, manifests, or launcher DBs for installed games (`IsInstalled = true`). |
+| `CloudLibraryProvider` | Checks `IsAvailable(settings)` and returns owned/catalog **uninstalled** games (`IsInstalled = false`), skipping titles already present in `installed`. |
+| `PostScanEnricher` | Runs after cross-platform deduplication to merge playtime/last-played stats or backfill deterministic `CatalogCoverUrl` values. |
+| `LaunchTargetResolver` | Optionally rewrites a game's `LaunchSpec` right before launching (for example, resolving a Game Pass PFN to a Microsoft Store ProductId). |
+| `IdleConnectionCloser` | Releases idle HTTP/TLS pools after library refresh (`CloseIdleConnections()`). |
 
 ---
 
-## `SteamCloudLibraryProvider`
+## Central registration: `providers.NewDefaultRegistry()`
 
-File: `Services/LibraryProviders/SteamCloudLibraryProvider.cs`
+File: `internal/providers/registry.go`
 
-| | |
-|--|--|
-| **Available if** | Steam API configured **or** Steam installed |
-| **Data source** | Pre-loaded list in `SetOwnedGames` from `RefreshLibraryAsync` |
-| **Filtering** | Skips AppIds already present as installed |
-| **LaunchSpec** | `protocol` → `steam://install/{appId}` |
-| **Install attempts** | `steam://install`, Steam launcher with protocol |
+`NewDefaultRegistry()` constructs a `providers.Registry` containing all 9 storefronts and passes its slices into `application.NewLibraryUseCase` (wired in `cmd/opengamehub/wire.go` and `cmd/ogh-diag/main.go`):
 
-The owned list is prepared **before** scanning in `GameLibraryService.RefreshLibraryAsync`, not inside the provider.
+- **InstalledScanners (9):** `steam`, `epic`, `ea`, `battlenet`, `ubisoft`, `riot`, `rockstar`, `xbox`, `gog`
+- **CloudProviders (9):** `steam`, `epic`, `gog`, `ubisoft`, `ea`, `riot`, `rockstar`, `battlenet`, `xbox`
+- **Enrichers (5):** `steam.Enricher`, `ubisoft.CoverEnricher`, `riot.CoverEnricher`, `rockstar.CoverEnricher`, `battlenet.CoverEnricher`
+- **LaunchResolvers (1):** `xbox.LaunchTargetResolver`
+- **CoverSources (7):** `SteamLocalCoverSource`, `CatalogURLCoverSource`, `SteamCDNCoverSource`, `BattleNetCoverSource`, `RiotCoverSource`, `RockstarCoverSource`, `SteamStoreAPICoverSource`
+- **Account Gateways (4):** `XboxGateway`, `EpicGateway`, `SteamGateway`, `BattleNetGateway`
+- **IdleClosers:** `epic.CloudClient`, `xbox.CloudClient`, `SteamStoreAPICoverSource`, `defaultTransportCloser` (plus `covers.MetadataService`)
 
----
+### Error isolation during refresh (`LibraryUseCase.RefreshLibrary`)
 
-## `EpicCloudLibraryProvider`
-
-File: `Services/LibraryProviders/EpicCloudLibraryProvider.cs`
-
-| | |
-|--|--|
-| **Available if** | `LegendaryClient.IsAvailable()` |
-| **Source** | `legendary list --json` → `LegendaryCatalogEntry` |
-| **Filtering** | By `app_name` and normalized title vs installed |
-| **LaunchSpec** | `protocol` with URL `com.epicgames.launcher://apps/{namespace}%3A{catalogId}%3A{appName}?action=install` |
-| **Install attempts** | `legendary install`, protocol, Epic Launcher exe, `legendary launch` |
-
-**Decision:** protocol-type `LaunchSpec` so `MainWindowViewModel` uses `EpicLauncherClient` (primary path). `GetInstallLaunchAttempts` is backup if `LaunchGame` is called directly.
+1. Custom user-added games (`domain.PlatformCustom`) from the existing DB are preserved.
+2. Each `InstalledScanner` runs in isolation; errors are logged and appended to `RefreshStats.PlatformFailures` without aborting other storefronts.
+3. Each `CloudLibraryProvider` runs only if `IsAvailable(settings)` returns `true`. If a cloud provider fails (for example, temporary network outage), `failedCloud[platform]` is marked and `domain.PreserveCatalogEntriesForFailedProviders` keeps previously cached cloud entries for that storefront instead of wiping them.
+4. `domain.FilterEpicWrappers` and `domain.Deduplicate` merge the full set.
+5. Every `PostScanEnricher` runs over the deduplicated slice.
+6. `GameRepository.SyncScannedGames` persists the library while preserving user favorites, custom covers, and cached cover paths.
+7. `ReleasePostSyncMemory` closes idle HTTP connections, shrinks SQLite page cache (`PRAGMA shrink_memory`), runs GC + `debug.FreeOSMemory()`, and trims the Windows working set.
 
 ---
 
-## `UbisoftCloudLibraryProvider`
+## Provider reference (all 9 storefronts)
 
-File: `Services/LibraryProviders/UbisoftCloudLibraryProvider.cs`
+### 1. Steam (`internal/providers/steam`)
 
-| | |
-|--|--|
-| **Available if** | Ubisoft Connect installed (GameLib) **and** configuration cache file exists |
-| **Source** | `UbisoftCatalogReader.ReadCatalog()` |
-| **LaunchSpec** | `uplay://install/{uplayId}` |
+- **Scanner**: `steam.InstalledScanner` — parses `libraryfolders.vdf` + `appmanifest_*.acf`.
+- **CloudProvider**: `steam.CloudProvider`
+  - **Available if**: Always returns `true` (uses Steam Web API when configured, otherwise falls back to local `loginusers.vdf` + `localconfig.vdf` + `librarycache/*.json`).
+  - **LaunchSpec**: `protocol` → `steam://install/<appID>`.
+  - **Stats handoff**: Retains per-AppID playtime and `LastPlayed` in memory for `steam.Enricher` to apply onto installed games without a second API call.
+- **PostScanEnricher**: `steam.Enricher` — merges playtime/last-played and ensures `CatalogCoverUrl` points to Fastly Steam CDN.
 
-No real-time remote API — only what the launcher already synced to disk.
+### 2. Epic Games (`internal/providers/epic`)
+
+- **Scanner**: `epic.InstalledScanner` — parses `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`.
+- **CloudProvider**: `epic.CloudProvider` (backed by `*epic.CloudClient`)
+  - **Available if**: `epic.CloudClient.IsAuthenticated()` (DPAPI `%LocalAppData%\OpenGameHUB\epic\tokens.dat`, with automatic one-time migration from legacy `~/.config/legendary/user.json`).
+  - **Source**: Direct pure-Go HTTP calls to Epic's Windows Assets API and Bulk Catalog API (batched 50 items per request, 4 concurrent workers).
+  - **LaunchSpec**: `protocol` → `com.epicgames.launcher://apps/<namespace>%3A<catalogItemId>%3A<appName>?action=install`.
+- See [epic-and-legendary.md](epic-and-legendary.md).
+
+### 3. GOG Galaxy (`internal/providers/gog`)
+
+- **Scanner**: `gog.InstalledScanner` — reads `InstalledBaseProducts` + `GamePieces` (type 407) from `galaxy-2.0.db` (`?mode=ro`).
+- **CloudProvider**: `gog.CloudProvider`
+  - **Available if**: `%ProgramData%\GOG.com\Galaxy\storage\galaxy-2.0.db` exists.
+  - **Source**: `LibraryReleases` joined with `ProductsToReleaseKeys`, `ReleaseProperties` (`isDlc = 0 AND isVisibleInLibrary = 1`), and `GamePieces` type 407.
+  - **LaunchSpec**: `protocol` → `goggalaxy://openGameView/<releaseKey>`.
+
+### 4. Ubisoft Connect (`internal/providers/ubisoft`)
+
+- **Scanner**: `ubisoft.InstalledScanner` — enumerates `HKLM\SOFTWARE\Ubisoft\Launcher\Installs\*` (64-bit & 32-bit views).
+- **CloudProvider**: `ubisoft.CloudProvider`
+  - **Available if**: Ubisoft Connect install directory and `cache\configuration\configurations` file exist.
+  - **Source**: Protobuf (`internal/protowire`) + YAML (`gopkg.in/yaml.v3`) local cache reader (`ubisoft.ReadLibraryEntries`).
+  - **LaunchSpec**: `protocol` → `uplay://install/<uplayId>`.
+- **PostScanEnricher**: `ubisoft.CoverEnricher` — fills `CatalogCoverUrl` with Ubisoft CDN thumbnail URLs.
+
+### 5. EA Desktop / Origin (`internal/providers/ea`)
+
+- **Scanner**: `ea.InstalledScanner` — scans Windows Registry (`EA Games`, `Origin Games`, `Electronic Arts`) + `__Installer\installerdata.xml`.
+- **CloudProvider**: `ea.CloudProvider`
+  - **Available if**: `ea.FindEaDesktopExecutable() != ""`.
+  - **Source**: Pure-Go AES-256-CBC decryption of `%ProgramData%\EA Desktop\...\IS` (`ea.DecryptInstallInfoFileNative`), falling back to EA Desktop log parsing (`ea.ReadCatalogFromLogs`).
+  - **LaunchSpec**: `protocol` → `link2ea://openlibrary?slug=<baseSlug>&platform=EA`.
+- See [ea-desktop.md](ea-desktop.md).
+
+### 6. Riot Games (`internal/providers/riot`)
+
+- **Scanner**: `riot.InstalledScanner` — reads `%ProgramData%\Riot Games\Metadata\*.live\*.product_settings.yaml`.
+- **CloudProvider**: `riot.CloudProvider`
+  - **Available if**: `riot.IsLauncherInstalled()` (`RiotClientServices.exe` located via `RiotClientInstalls.json` or default folders).
+  - **Source**: Built-in live product catalog + `Metadata\` folder discovery (`riot.ReadLibraryEntries`).
+  - **LaunchSpec**: `launcher-args` → `RiotClientServices.exe|--launch-product=<id> --launch-patchline=live --skip-to-install`.
+- **PostScanEnricher**: `riot.CoverEnricher` — populates static IGDB cover URLs.
+- See [riot.md](riot.md).
+
+### 7. Rockstar Games (`internal/providers/rockstar`)
+
+- **Scanner**: `rockstar.InstalledScanner` — combines installed paths from decrypted `titles.dat` with `HKLM\SOFTWARE\Rockstar Games\*` and Uninstall registry keys.
+- **CloudProvider**: `rockstar.CloudProvider`
+  - **Available if**: `rockstar.FindLauncherExecutable() != ""`.
+  - **Source**: Pure-Go AES-256-CBC decryption (zero key/IV) of `%ProgramData%\Rockstar Games\Launcher\titles.dat` and `recognised_titles.dat`.
+  - **LaunchSpec**: `launcher-args` → `Launcher.exe|-enableFullMode -install=<titleID>`.
+- **PostScanEnricher**: `rockstar.CoverEnricher` — populates Rockstar FOB CDN / IGDB cover URLs.
+
+### 8. Battle.net (`internal/providers/battlenet`)
+
+- **Scanner**: `battlenet.InstalledScanner` — scans Windows Uninstall registry keys for Battle.net/Blizzard `--uid=` entries.
+- **CloudProvider**: `battlenet.CloudProvider`
+  - **Available if**: `battlenet.FindLauncherExecutable() != ""`.
+  - **Source**: Pure-Go protobuf parser (`internal/protowire`) over `%ProgramData%\Battle.net\Agent\product.db`, merged with optional `%LocalAppData%\OpenGameHUB\battlenet\library-cache.json` and mapped via embedded `games.json`.
+  - **LaunchSpec**: `launcher-args` → `Battle.net.exe|--exec="install <ProductID>"`.
+- **PostScanEnricher**: `battlenet.CoverEnricher` — populates Blizzard CDN / IGDB cover URLs.
+- See [battlenet.md](battlenet.md).
+
+### 9. Xbox / PC Game Pass (`internal/providers/xbox`)
+
+- **Scanner**: `xbox.InstalledScanner` — reads `.GamingRoot` (`RGBX`), `XboxGames`, `GamingServices\PackageRepository\Root`, and `AppxManifest.xml`.
+- **CloudProvider**: `xbox.CloudProvider` (backed by `*xbox.CloudClient`)
+  - **Available if**: `xbox.CloudClient.IsAuthenticated()` (DPAPI `xbox/login.dat` and `xbox/xsts.dat` present).
+  - **Source**: PC Game Pass SIGL v2 + Microsoft DisplayCatalog v7.0 batch lookup (25 products per batch, PC-installable filter).
+  - **LaunchSpec**: `protocol` → `msxbox://game/?productId=<StoreProductID>` (or `ms-windows-store://pdp/?PFN=<PFN>` fallback).
+- **LaunchTargetResolver**: `xbox.LaunchTargetResolver` — resolves PFN-only `ms-windows-store://` specs to `msxbox://game/?productId=<bigId>` at click time.
+- See [xbox.md](xbox.md).
 
 ---
 
-## `EaCloudLibraryProvider`
+## Adding a new platform
 
-File: `Services/LibraryProviders/EaCloudLibraryProvider.cs`
+Thanks to the Open/Closed Principle (OCP) design in `internal/application/ports.go`:
 
-| | |
-|--|--|
-| **Available if** | `EaCatalogReader` returns entries (decrypted cache or logs) |
-| **Source** | `EaCatalogReader.ReadLibraryEntries()` |
-| **LaunchSpec** | `link2ea://` / EA catalog install URLs |
-| **Install attempts** | EA Desktop, origin/link2ea protocols |
+1. Add a new enum constant and label/slug/priority in `internal/domain/platform.go`.
+2. Create `internal/providers/<platform>/` implementing `application.InstalledScanner` and (optionally) `application.CloudLibraryProvider`, `application.PostScanEnricher`, `application.LaunchTargetResolver`, and `application.CoverSource`.
+3. Register the new adapters in `providers.NewRegistry()` (`internal/providers/registry.go`).
+4. Add unit tests for parsing and adapters in `internal/providers/<platform>/`.
 
-Before reading catalog, `ScanAllGames` calls `EaCatalogReader.InvalidateCache()` to force re-read. See [ea-desktop.md](ea-desktop.md) for full EA flow.
-
----
-
-## `RiotCloudLibraryProvider`
-
-File: `Services/LibraryProviders/RiotCloudLibraryProvider.cs`
-
-| | |
-|--|--|
-| **Available if** | `RiotClientServices.exe` found |
-| **Source** | `RiotCatalogReader.ReadLibraryEntries()` — known products + `%ProgramData%\Riot Games\Metadata\` |
-| **Filtering** | Skips installed products and duplicates matched by id, launch args, or title |
-| **LaunchSpec** | `launcher-args` → `RiotClientServices.exe` with `--launch-product` and `--skip-to-install` |
-| **Install attempts** | Install args, launch args, original `LaunchSpec` |
-
-Full design: [riot.md](riot.md).
-
----
-
-## `GogCloudLibraryProvider`
-
-File: `Services/LibraryProviders/GogCloudLibraryProvider.cs`
-
-| | |
-|--|--|
-| **Available if** | GOG Galaxy installed and `galaxy-2.0.db` exists |
-| **Source** | `GogCatalogReader.ReadLibraryEntries()` — `LibraryReleases`, `GamePieces` type 407 |
-| **Installed scan** | `GogDesktopScanner` (separate from provider interface) |
-| **LaunchSpec** | `goggalaxy://openGameView/{releaseKey}` or `GalaxyClient.exe` args |
-| **Install attempts** | Protocol URL, then `GalaxyClient.exe /command=launch /gameId={id}` |
-
-**Note:** GameLib may report GOG with zero games; the Galaxy SQLite DB is the authoritative source for library size.
-
----
-
-## `XboxCloudLibraryProvider`
-
-File: `Services/LibraryProviders/XboxCloudLibraryProvider.cs`
-
-| | |
-|--|--|
-| **Available if** | Microsoft account connected (`XboxTokenStore` has valid tokens) |
-| **Source** | `XboxAccountClient.GetPcLibraryEntriesAsync()` — Xbox title hub + optional playtime stats |
-| **Pre-load** | `LoadLibraryAsync()` in `RefreshLibraryAsync` before `ScanAllGames` |
-| **Filtering** | PC games only; skips PFN/title matches against installed `Platform.GamePass` entries |
-| **LaunchSpec** | `msxbox://game/?productId=…` or `ms-windows-store://pdp/?PFN=…` |
-| **Install attempts** | `XboxInstallClient` URI chain |
-
-Auth: Settings → connect Microsoft account. See [xbox.md](xbox.md).
-
----
-
-## Extending with a new platform
-
-1. Implement `ICloudLibraryProvider`
-2. Register in `GameLibraryService` ctor
-3. Add `Platform` if needed
-4. Document data source (API vs cache) in [platform-integrations.md](platform-integrations.md)
-5. Add localization strings if there is platform-specific UI
-
-No need to touch `GameDatabase` if `UnifiedGame` + `LaunchSpec` are sufficient.
+No changes are required in `LibraryUseCase`, `storage.GameDatabase`, or `covers.MetadataService`.

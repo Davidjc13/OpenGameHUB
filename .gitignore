@@ -1,17 +1,11 @@
 # Build output
 bin/
-obj/
 dist/
 publish/
 
 # IDE / editor
-.vs/
 .vscode/
 .idea/
-*.user
-*.suo
-*.userosscache
-*.sln.docstates
 
 # OS
 Thumbs.db
@@ -21,19 +15,11 @@ Desktop.ini
 # Logs and diagnostics
 *.log
 coverage/
-
-# NuGet
-*.nupkg
-project.lock.json
-
-# Avalonia
-*.axaml.cs.bak
+coverage.out
+coverage.html
 
 # Local secrets (never commit API keys)
 settings.local.json
 
 # Local docs / legal drafts (not for the repo)
 docs/*.local.md
-
-# Downloaded third-party binaries (fetched by scripts/fetch-legendary.ps1)
-third-party/legendary/legendary.exe

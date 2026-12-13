@@ -16,11 +16,9 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget/material"
 
+	"github.com/Davidjc13/OpenGameHUB/internal/application"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
-	"github.com/Davidjc13/OpenGameHUB/internal/library"
-	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
-	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
 func (a *App) openAddCustomGameModalLocked() {
@@ -28,9 +26,9 @@ func (a *App) openAddCustomGameModalLocked() {
 	a.customExeEd.SetText("")
 	a.settingsStatus = ""
 	a.activeModal = modalAddCustomGame
-	if len(a.installedProgs) == 0 {
+	if len(a.installedProgs) == 0 && a.services != nil && a.services.CustomGames != nil {
 		go func() {
-			progs := library.ScanInstalledPrograms()
+			progs := a.services.CustomGames.ScanInstalledPrograms()
 			if len(progs) > maxInstalledProgs {
 				progs = progs[:maxInstalledProgs]
 			}
@@ -52,11 +50,11 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 		}
 		if a.btnModalConfirm.Clicked(gtx) {
 			name := strings.TrimSpace(a.colNameEditor.Text())
-			if name != "" {
+			if name != "" && a.services != nil && a.services.Collections != nil {
 				if a.activeModal == modalNewCollection {
-					_, _ = a.svc.DB.CreateCollection(name)
+					_, _ = a.services.Collections.Create(name)
 				} else if a.renamingColID != "" {
-					_ = a.svc.DB.RenameCollection(a.renamingColID, name)
+					_ = a.services.Collections.Rename(a.renamingColID, name)
 				}
 				a.reloadCollectionsLocked()
 			}
@@ -68,20 +66,20 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 			return
 		}
 		if a.btnBrowseExe.Clicked(gtx) {
-			go func() {
-				p, ok := winapi.OpenFileDialog(
-					i18n.T("AddCustomGame"),
-					"Executables (*.exe)", "*.exe",
-					"All Files (*.*)", "*.*",
-				)
-				if !ok || p == "" {
-					return
-				}
-				a.mu.Lock()
-				a.customExeEd.SetText(p)
-				a.mu.Unlock()
-				w.Invalidate()
-			}()
+			if a.services != nil && a.services.Dialogs != nil {
+				go func() {
+					p, err := a.services.Dialogs.OpenExecutable()
+					if err != nil || p == "" {
+						return
+					}
+					a.mu.Lock()
+					a.customExeEd.SetText(p)
+					a.mu.Unlock()
+					if w != nil {
+						w.Invalidate()
+					}
+				}()
+			}
 		}
 		for i, prog := range a.installedProgs {
 			if i >= len(a.progPickBtns) {
@@ -93,9 +91,13 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 			}
 		}
 		if a.btnModalConfirm.Clicked(gtx) {
+			if a.services == nil || a.services.CustomGames == nil {
+				a.settingsStatus = application.ErrNotConfigured.Error()
+				return
+			}
 			title := strings.TrimSpace(a.customTitleEd.Text())
 			exe := strings.TrimSpace(a.customExeEd.Text())
-			game, err := library.AddCustomGame(a.svc.DB, title, exe)
+			game, err := a.services.CustomGames.AddCustomGame(title, exe)
 			if err != nil {
 				a.settingsStatus = err.Error()
 			} else {
@@ -127,7 +129,11 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 			return
 		}
 		if a.btnDetectSteamLocal.Clicked(gtx) {
-			if acc := steam.DetectActiveLocalAccount(""); acc != nil {
+			var acc *application.SteamLocalAccount
+			if a.services != nil && a.services.Auth != nil {
+				acc = a.services.Auth.DetectSteamLocal()
+			}
+			if acc != nil {
 				a.steamIDEd.SetText(acc.SteamID64)
 				a.settingsStatus = "Detected local Steam account: " + acc.PersonaName + " (" + acc.SteamID64 + ")"
 			} else {
@@ -135,15 +141,18 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 			}
 		}
 		if a.btnSteamBrowserAuth.Clicked(gtx) {
-			a.runInteractiveOAuthAsync(w, "steam")
+			go a.runInteractiveOAuthAsync(w, "steam")
 		}
 		if a.btnTestSaveSteam.Clicked(gtx) {
 			apiKey := strings.TrimSpace(a.steamKeyEd.Text())
 			steamID := strings.TrimSpace(a.steamIDEd.Text())
 			a.settingsStatus = "Testing Steam Web API..."
 			go func() {
+				if a.services == nil || a.services.Auth == nil {
+					return
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				owned, err := steam.FetchOwnedGames(ctx, apiKey, steamID)
+				ownedCount, err := a.services.Auth.TestAndSaveSteam(ctx, apiKey, steamID)
 				cancel()
 				a.mu.Lock()
 				if err != nil {
@@ -151,14 +160,13 @@ func (a *App) handleModalEventsLocked(gtx layout.Context, w *app.Window) {
 				} else {
 					a.settingsDraft.SteamApiKey = apiKey
 					a.settingsDraft.SteamId = steamID
-					if a.svc.Settings != nil {
-						_ = a.svc.Settings.Save(a.settingsDraft)
-					}
-					a.settingsStatus = fmt.Sprintf("Steam connected! (%d owned games)", len(owned))
+					a.settingsStatus = fmt.Sprintf("Steam connected! (%d owned games)", ownedCount)
 					a.activeModal = modalSettings
 				}
 				a.mu.Unlock()
-				w.Invalidate()
+				if w != nil {
+					w.Invalidate()
+				}
 			}()
 		}
 	}
@@ -209,7 +217,7 @@ func (a *App) layoutCollectionNameModal(gtx layout.Context, title string) layout
 
 func (a *App) layoutAddCustomGameModal(gtx layout.Context) layout.Dimensions {
 	a.mu.Lock()
-	progs := append([]library.InstalledProgram(nil), a.installedProgs...)
+	progs := append([]application.InstalledProgram(nil), a.installedProgs...)
 	status := a.settingsStatus
 	a.mu.Unlock()
 

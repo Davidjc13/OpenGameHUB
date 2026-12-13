@@ -55,8 +55,8 @@ func FindAuthHostExecutable() string {
 	}
 	if cwd, err := os.Getwd(); err == nil {
 		candidates = append(candidates,
-			filepath.Join(cwd, "bridge", "OghAuthHost", "bin", "Release", "net8.0-windows10.0.19041.0", "ogh-auth.exe"),
-			filepath.Join(cwd, "bridge", "OghAuthHost", "bin", "Debug", "net8.0-windows10.0.19041.0", "ogh-auth.exe"),
+			filepath.Join(cwd, "bin", "ogh-auth.exe"),
+			filepath.Join(cwd, "publish", "win-x64", "tools", "auth", "ogh-auth.exe"),
 		)
 	}
 	for _, c := range candidates {

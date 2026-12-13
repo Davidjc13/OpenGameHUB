@@ -15,7 +15,9 @@ import (
 const (
 	eaAllUsersGenericID = "allUsersGenericId"
 	eaInstallInfoTag    = "IS"
-	eaHeaderSkipBytes   = 64
+	// InstallInfoHeaderSkipBytes is the fixed header prefix before AES-CBC ciphertext in EA's IS file.
+	InstallInfoHeaderSkipBytes = 64
+	eaHeaderSkipBytes          = InstallInfoHeaderSkipBytes
 )
 
 // HardwareInfo holds the 9 Windows hardware identifiers used by EA Desktop to derive
@@ -35,6 +37,11 @@ type HardwareInfo struct {
 var eaPrecomputedIV = [16]byte{
 	0x84, 0xef, 0xc4, 0xb8, 0x36, 0x11, 0x9c, 0x20,
 	0x41, 0x93, 0x98, 0xc3, 0xf3, 0xf2, 0xbc, 0xef,
+}
+
+// InstallInfoIV returns the 16-byte AES-CBC IV used for EA Desktop's encrypted IS file.
+func InstallInfoIV() [16]byte {
+	return eaPrecomputedIV
 }
 
 func (h HardwareInfo) FormatHardwareString() string {

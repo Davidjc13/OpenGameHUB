@@ -9,10 +9,10 @@ import (
 )
 
 var (
-	modPsapi                    = syscall.NewLazyDLL("psapi.dll")
-	procGetProcessMemInfo       = modPsapi.NewProc("GetProcessMemoryInfo")
-	procGetCurrentProcess       = modKernel32.NewProc("GetCurrentProcess")
-	procSetProcessWorkingSetSz  = modKernel32.NewProc("SetProcessWorkingSetSize")
+	modPsapi                   = syscall.NewLazyDLL("psapi.dll")
+	procGetProcessMemInfo      = modPsapi.NewProc("GetProcessMemoryInfo")
+	procGetCurrentProcess      = modKernel32.NewProc("GetCurrentProcess")
+	procSetProcessWorkingSetSz = modKernel32.NewProc("SetProcessWorkingSetSize")
 )
 
 // TrimWorkingSet asks Windows to release unused physical pages from the process working set

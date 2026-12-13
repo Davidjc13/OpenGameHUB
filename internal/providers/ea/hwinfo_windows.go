@@ -33,10 +33,10 @@ var (
 func cpuidLeaf1() (eax, edx uint32)
 
 type smbiosInfo struct {
-	BIOSVendor      string
-	SystemSerial    string
-	BoardVendor     string
-	BoardSerial     string
+	BIOSVendor   string
+	SystemSerial string
+	BoardVendor  string
+	BoardSerial  string
 }
 
 // CollectHardwareCandidates gathers local Windows hardware identifiers (zero WMI, zero subprocesses)

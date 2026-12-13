@@ -1,187 +1,123 @@
-# Epic Games and legendary
+# Epic Games (Native Pure-Go Integration)
 
-## Why legendary
-
-Epic does not publish a REST API for "my library" for third-party applications. Real options:
-
-1. **legendary** (open source CLI) — used by the community and alternative launchers
-2. Launcher scraping — fragile and may violate ToS
-3. Local manifests only — installed games only, no cloud library
-
-OpenGameHUB chooses **legendary** to list owned games and authenticate, with installation delegated to the **official Epic Games Launcher**.
+> **Filename note:** This file retains its historical filename (`epic-and-legendary.md`) for link compatibility. **`legendary.exe` has been completely removed** from OpenGameHUB. Authentication, token refresh, Windows asset listing, bulk catalog fetching, and installed manifest scanning are now implemented **100% natively in pure Go (`CGO_ENABLED=0`)** with DPAPI-encrypted token storage.
 
 ---
 
-## Components
+## Architecture overview
+
+OpenGameHUB communicates directly with Epic Games' public launcher OAuth2, Assets, and Catalog endpoints in pure Go — eliminating the external Python/PyInstaller `legendary.exe` binary, bootstrap downloader, and plaintext `user.json` token storage. Game downloads and installations remain delegated to the official **Epic Games Launcher** via the `com.epicgames.launcher://` protocol.
+
+### Components
 
 | File | Role |
 |------|------|
-| `Services/LegendaryClient.cs` | Wrapper around the legendary executable |
-| `Services/Epic/LegendaryBootstrap.cs` | Ensures legendary exists on disk |
-| `Services/Epic/EpicAuthHelper.cs` | Copies auth from legendary → `settings.json` |
-| `Services/Epic/EpicLauncherClient.cs` | Opens install protocol URL |
-| `Services/Epic/EpicManifestScanner.cs` | Installed Epic games via `.item` JSON |
-| `Services/LibraryProviders/EpicCloudLibraryProvider.cs` | Cloud library |
+| `internal/providers/epic/cloud.go` | `CloudClient`: OAuth2 code exchange, automatic refresh-token renewal, session revocation, Windows Assets API, concurrent Bulk Catalog API, DLC/UE filtering, and `keyImages` cover selection |
+| `internal/providers/epic/manifests.go` | `ScanInstalledManifests`: parses canonical Epic Games Launcher `*.item` JSON manifests |
+| `internal/providers/epic/adapter.go` | Clean Architecture adapters implementing `application.InstalledScanner`, `application.CloudLibraryProvider`, `application.EpicAccountGateway`, and `application.IdleConnectionCloser` |
+| `internal/storage/epic_tokens.go` | `EpicTokenStore`: DPAPI-encrypted `%LocalAppData%\OpenGameHUB\epic\tokens.dat` + one-time non-destructive migration from legacy `~/.config/legendary/user.json` |
+| `internal/auth/` + `cmd/ogh-auth` | Ephemeral WebView2 helper (`ogh-auth.exe`) that captures `authorizationCode` directly from `https://www.epicgames.com/id/api/redirect` without any third-party redirect domain |
 
 ---
 
-## Obtaining legendary
+## Epic authentication flow
 
-Search order (`LegendaryClient.FindExecutable`):
+### Connect (Settings → Epic Games)
 
-1. In-memory cache
-2. Bundled: `{app}/tools/legendary.exe` (optional in publish)
-3. Managed: `%LocalAppData%\OpenGameHUB\tools\legendary.exe`
-4. `where legendary` on PATH
-5. Known paths (pip, pipx, `.local/bin`, etc.)
+```mermaid
+sequenceDiagram
+    participant User
+    participant App as OpenGameHUB (AuthUseCase)
+    participant Host as ogh-auth.exe (WebView2)
+    participant Epic as epicgames.com
 
-If missing, `LegendaryBootstrap.EnsureInstalledAsync` downloads the **pinned** Windows build from `third-party/legendary/manifest.json` (currently legendary 0.21.1). The file is written to a `.download` path, then `LegendaryManifest.VerifyFile` checks size and SHA-256 against the embedded hash **before** moving it to `%LocalAppData%\OpenGameHUB\tools\legendary.exe`. A mismatch aborts the install and leaves the managed path unused.
-
-`scripts/fetch-legendary.ps1` uses the same pinned URL and hash when bundling `legendary.exe` into the installer.
-
-To bump legendary, update `third-party/legendary/manifest.json` (`version`, `downloadUrl`, `sha256`, `sizeBytes`) after verifying the upstream release.
-
-**Why bundled .exe:** Windows users without Python can use the app without installing legendary manually.
-
----
-
-## Epic authentication
-
-### Connect (Settings)
-
-**Preferred (WebView2 available):**
-
-```
-LegendaryBootstrap.EnsureInstalledAsync
-  → EmbeddedBrowserService + EpicAuthCaptureStrategy
-  → User signs in on legendary.gl / epicgames.com (allowlisted hosts only)
-  → App captures authorizationCode from Epic redirect response
-  → LegendaryClient.RunAuthWithCodeAsync(code)
-  → Credentials in ~/.config/legendary/user.json
-  → EpicAuthHelper.PersistFromLegendary
+    User->>App: Click Connect Epic Games
+    App->>Host: Spawn isolated AuthProfile session
+    Host->>Epic: Navigate to /id/login?redirectUrl=/id/api/redirect?...
+    User->>Epic: Sign in on Epic login page
+    Epic-->>Host: JSON response at /id/api/redirect { authorizationCode }
+    Host->>App: Return { ok: true, code } on stdout & delete AuthProfile
+    App->>Epic: POST /account/api/oauth/token (grant_type=authorization_code)
+    App->>App: Encrypt tokens with DPAPI → %LocalAppData%\OpenGameHUB\epic\tokens.dat
+    App->>App: Save EpicAccountId + EpicDisplayName in settings.json
 ```
 
-**Fallback (no WebView2 runtime):**
+Key details:
 
-```
-LegendaryClient.RunAuth()   // hidden process, legendary opens browser
-```
+- **Direct Epic redirect URL**: `epic.AuthorizeURL()` opens `https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fwww.epicgames.com%2Fid%2Fapi%2Fredirect%3FclientId%3D34a02cf8f4414e29b15921876da36f9a%26responseType%3Dcode`. No third-party domain (such as `legendary.gl`) is involved or allowlisted.
+- **No JS injection**: `ogh-auth.exe` inspects only the capped (≤ 1 MiB) HTTP response body of `/id/api/redirect` via WebView2 `WebResourceResponseReceived` and extracts the JSON `authorizationCode` field.
+- **Token exchange (`CloudClient.CompleteLogin`)**: Exchanges `authorization_code` (`token_type=eg1`) at `https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token` using the public Epic Games Launcher OAuth client credentials.
+- **Automatic refresh (`CloudClient.EnsureAccessToken`)**: Checks `IsAccessTokenValid(now)` with a 5-minute safety margin and transparently renews expired access tokens via `grant_type=refresh_token` while holding an internal mutex.
+- **Fallback if WebView2 host is unavailable**: `AuthUseCase.ConnectEpic` opens `AuthorizeURL()` in the system browser.
 
-See [auth-browser-security.md](auth-browser-security.md) for the OAuth browser threat model.
-
-### Persistence in OpenGameHUB
-
-`EpicAuthHelper.PersistFromLegendary` reads `user.json` and stores:
-
-- `EpicAccountId`
-- `EpicDisplayName`
-
-**Why duplicate in settings:** the UI can show connected state without reading JSON on every binding; `HasEpicAuth` complements `LegendaryClient.HasStoredCredentials()`.
+See [auth-browser-security.md](auth-browser-security.md) for the full WebView2 security model.
 
 ### Disconnect
 
-```
-LegendaryClient.ClearStoredCredentials()  // deletes user.json, entitlements, metadata
-EpicAuthHelper.Clear(settings)
-LegendaryClient.RunDisconnectAsync()    // legendary auth --delete (8 s timeout)
-```
+`AuthUseCase.DisconnectEpic` → `CloudClient.Logout`:
 
-Order: clear local first so the UI responds even if legendary hangs.
-
-### When is the prompt offered?
-
-`ShouldOfferLegendaryPrompt` in `GameLibraryService`:
-
-- Epic Launcher installed
-- legendary available
-- No credentials and no `HasEpicAuth`
-- User did not check "Don't remind me" (`DismissLegendaryPrompt`)
+1. Best-effort `DELETE https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/sessions/kill/{accessToken}` (8 s timeout).
+2. Deletes `%LocalAppData%\OpenGameHUB\epic\tokens.dat` via `EpicTokenStore.Clear()`.
+3. Clears `EpicAccountId` and `EpicDisplayName` from `settings.json`.
 
 ---
 
-## Cloud library
+## DPAPI token storage & one-time legacy migration
 
-```
-legendary list --json
-  → ParseCatalogJson
-  → LegendaryCatalogEntry(AppName, AppTitle, CatalogNamespace, CatalogItemId)
-```
+Tokens are persisted exclusively in Windows DPAPI (`CryptProtectData`, `CurrentUser` scope):
 
-Filters DLC (`is_dlc`). `namespace` + `id` metadata feed the install URL.
+- **Path**: `%LocalAppData%\OpenGameHUB\epic\tokens.dat`
+- **Fields (`storage.EpicTokenData`)**: `accessToken`, `refreshToken`, `expiresAt`, `refreshExpiresAt`, `accountId`, `displayName`
+- **Display metadata in `settings.json`**: `EpicAccountId` and `EpicDisplayName` only (never tokens).
 
-`EpicCloudLibraryProvider` excludes games already installed (by `app_name` or normalized title).
+### Non-destructive migration from legacy Legendary installs
 
----
-
-## Installation: protocol vs legendary
-
-### Primary path (UI)
-
-`MainWindowViewModel.LaunchSelectedGame`:
-
-```
-If Epic + not installed + LaunchSpec.protocol + Epic Launcher installed:
-  EpicLauncherClient.StartInstall(url)
-  // UseShellExecute = true → Windows opens the protocol
-  // App shows message and does NOT wait
-```
-
-Typical URL:
-
-```
-com.epicgames.launcher://apps/{namespace}%3A{catalogId}%3A{appName}?action=install
-```
-
-**Why `%3A`:** URL encoding of `:` in Epic's composite identifier (Sandbox:Catalog:Artifact).
-
-### Fallbacks (`GetInstallLaunchAttempts`)
-
-1. `legendary install {appName}`
-2. Direct protocol
-3. EpicGamesLauncher.exe with URL as argument
-4. `legendary launch {appName}`
-
-For when the protocol is not registered or the launcher does not respond.
-
-### Why we do NOT use legendary install as the primary path
-
-- Download managed by OpenGameHUB/legendary, not Epic → uninstall and path issues
-- UI blocked during large downloads
-- User explicitly asked for Epic to install and the app to stay free
-
-`LegendaryInstallProgress.cs` exists as possible future UI but is **not connected** to the current flow.
+On first check (`CloudClient.EnsureMigrated`), if `tokens.dat` does not yet exist, `EpicTokenStore.MigrateFromLegendary` checks `%LEGENDARY_CONFIG_PATH%\user.json` (or `%USERPROFILE%\.config\legendary\user.json`). If a valid `refresh_token` is found, it imports the session into DPAPI-encrypted `tokens.dat` **without modifying or deleting** the user's legacy file. After migration, OpenGameHUB never reads or writes `~/.config/legendary/` again.
 
 ---
 
-## Installed Epic games (manifests)
+## Cloud library (`CloudClient.ListCloudGames`)
 
-`EpicManifestScanner` reads:
-
-```
-C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests\*.item
-```
-
-JSON with `AppName`, install paths, executable.
-
-**Why in addition to GameLib:** GameLib sometimes misses Epic titles; manifests are the launcher's canonical source.
-
----
-
-## Launch installed games
-
-- If manifest has executable → `LaunchSpec.Executable`
-- Otherwise → protocol `com.epicgames.launcher://apps/{appName}?action=launch&silent=true`
+1. **Windows Assets API**: `GET https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/Windows?label=Live` (16 MiB body cap).
+   - Filters out Unreal Engine assets (`namespace == "ue"`) and deduplicates by `appName`.
+   - Groups `catalogItemId` values by `namespace`.
+2. **Bulk Catalog API**: `GET https://catalog-public-service-prod06.ol.epicgames.com/catalog/api/shared/namespace/{ns}/bulk/items`
+   - Requests up to **50 items per batch** with **4 concurrent workers** (`includeDLCDetails=true`, `includeMainGameDetails=true`, `country=US`, `locale=en`).
+   - Filters out DLCs and non-game items (`isNonGameCatalogItem`: skips items with `mainGameItem != nil` or categories under `addons`, `dlc`, `engines`, `plugins`, `mods`, `digitalextras`).
+3. **Cover selection (`pickCatalogCoverURL`)**: Picks the first HTTPS image matching `DieselGameBoxTall`, `OfferImageTall`, `Thumbnail`, or `DieselGameBox`.
+4. **Deduplication against installed games**: Excludes entries matching an already-installed Epic `PlatformGameId` (`appName`) or normalized title.
+5. **Stable ID**: `epic:legendary:{appName}` (kept unchanged so existing user favorites, collections, and cached covers in `library.db` stay intact across upgrades).
+6. **Install LaunchSpec**:
+   ```text
+   com.epicgames.launcher://apps/{namespace}%3A{catalogItemId}%3A{appName}?action=install
+   ```
+   (`%3A` URL-encodes the `:` separator in Epic's composite `Sandbox:Catalog:Artifact` identifier.)
 
 ---
 
-## Credentials: legendary files
+## Installed Epic games (`internal/providers/epic/manifests.go`)
 
-Directory: `%USERPROFILE%\.config\legendary\` (or `LEGENDARY_CONFIG_PATH`)
+`ScanInstalledManifests()` reads all `*.item` JSON manifests in:
 
-| File | Contents |
-|------|----------|
-| `user.json` | Account, tokens (legendary) |
-| `entitlements.json` | Game entitlements |
-| `metadata.json` | Catalog metadata |
+```text
+C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests\
+%PROGRAMDATA%\Epic\EpicGamesLauncher\Data\Manifests\
+```
 
-OpenGameHUB **does not upload** these files to any server; it only uses them locally via CLI.
+Rules:
+
+- Skips incomplete installs (`bIsIncompleteInstall == true`) and missing install directories.
+- Deduplicates by lowercase `InstallLocation`.
+- **Stable ID**: `epic:manifest:{AppName}@{absNormalizedInstallPath}`
+- **LaunchSpec**:
+  1. Direct game executable discovered by `domain.FindBestGameExecutable(installPath)` (`executable`)
+  2. Fallback protocol `com.epicgames.launcher://apps/{AppName}?action=launch&silent=true` (`protocol`)
+
+---
+
+## Related documents
+
+- [platform-integrations.md](platform-integrations.md) — cross-platform overview
+- [cloud-providers.md](cloud-providers.md) — `application.CloudLibraryProvider` registration
+- [auth-browser-security.md](auth-browser-security.md) — ephemeral WebView2 host (`ogh-auth.exe`) and allowlists
+- [storage-and-settings.md](storage-and-settings.md) — DPAPI paths under `%LocalAppData%\OpenGameHUB\`

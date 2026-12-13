@@ -3,7 +3,7 @@
 #define MyAppVersion "dev"
 #endif
 #ifndef MySourceDir
-#define MySourceDir "..\publish\win-x64-release"
+#define MySourceDir "..\publish\win-x64"
 #endif
 #define MyAppPublisher "OpenGameHUB"
 #define MyAppExeName "OpenGameHUB.exe"
@@ -48,5 +48,5 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; skipifsilent: in-app updates run /SILENT and relaunch via AppUpdateService helper script.
+; skipifsilent: in-app updates run /SILENT and relaunch via the in-app updater helper script.
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

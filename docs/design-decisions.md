@@ -1,184 +1,149 @@
 # Design decisions
 
-This document captures the **why** behind decisions visible in the code. It is not a future roadmap.
+This document captures the **why** behind architectural and engineering decisions visible in the codebase.
 
-## SQLite as local library
+## Pure Go + Gio (`CGO_ENABLED=0`) over .NET / Avalonia / Electron
 
-**Decision:** persist the unified library in `%LocalAppData%\OpenGameHUB\library.db`.
-
-**Reasons:**
-
-- Fast startup: `LoadCachedGames()` before any network or disk scan
-- Keep favorites, cover paths, and playtime across sessions
-- Single portable file, easy to delete (dev mode: "Clear local database")
-- No dependency on a proprietary cloud service
-
-**Trade-off:** scanning must be synced with the DB (`SyncScannedGames` deletes rows no longer found in scans, but re-applies saved favorites and covers).
-
----
-
-## GameLib.NET as primary scanner
-
-**Decision:** GameLib's `LauncherManager` scans Steam, Epic, GOG, Ubisoft, EA App, Battle.net, Rockstar, and Riot.
+**Decision:** build OpenGameHUB as a 100% pure-Go (`go 1.26.0`, `CGO_ENABLED=0`) desktop application rendered with [Gio](https://gioui.org) (Direct3D 11 on Windows).
 
 **Reasons:**
 
-- Avoids reimplementing detection for each launcher
-- Options: `LoadLocalCatalogData = true`, `SearchExecutables = true`, `QueryOnlineData = false` (no dependency on GameLib online APIs)
+- A game launcher runs alongside demanding games; idle memory and CPU must stay negligible (~3–6 MB Working Set, ~11–13 MB Go heap, near-0% idle CPU vs 170–280 MB under the earlier .NET 8 + Avalonia + Skia/ANGLE implementation).
+- Single static ~18–19 MB `OpenGameHUB.exe` with zero runtime framework installation, zero DLL sprawl, and zero CGO build dependencies.
+- Full control over GC tuning (`debug.SetGCPercent(25)`, `debug.SetMemoryLimit(32 MiB)`), font memory (`text.NoSystemFonts()`), bounded cover decoding (max 2 decoders), and explicit OS working-set trimming.
 
-**Trade-off:** GameLib does not cover everything (Epic manifests in `ProgramData`, EA via registry/XML, Xbox Appx). Complementary scanners exist in `Services/`.
+See [go-rewrite-plan.md](go-rewrite-plan.md) for full before/after benchmarks.
 
 ---
 
-## `ICloudLibraryProvider` pattern
+## Clean Architecture + SOLID enforced by AST tests
 
-**Decision:** common interface for **owned but not installed** games + install strategies.
+**Decision:** separate `internal/domain` (pure stdlib), `internal/application` (segregated ports + 6 use cases), infrastructure/provider adapters, and `internal/ui` (Gio presentation), wired only in `cmd/opengamehub/wire.go`, and enforce all boundaries mechanically in [`tests/architecture/clean_arch_test.go`](../tests/architecture/clean_arch_test.go).
 
 **Reasons:**
 
-- Each platform gets its cloud library differently (API, legendary, encrypted local cache, logs)
-- `GameLibraryService` does not need a giant `switch (platform)` for cloud
-- Adding a platform = new implementation + register in constructor
-
-**File:** `Services/LibraryProviders/ICloudLibraryProvider.cs`
+- Prevents platform-specific code, SQLite queries, or Win32 syscalls from leaking into UI or domain rules.
+- Segregated ports (`InstalledScanner`, `CloudLibraryProvider`, `PostScanEnricher`, `LaunchTargetResolver`, `CoverSource`) let new storefronts plug in via `internal/providers/registry.go` without editing `LibraryUseCase` or `MetadataService` (Open/Closed Principle).
+- Every use case can be tested deterministically with pure Go fakes without real launchers, network, or Windows Registry state.
 
 ---
 
-## legendary for Epic (library and auth)
+## Decoupled black-box test suite (`tests/`)
 
-**Decision:** use the [legendary](https://github.com/derrod/legendary) CLI to list the Epic library and authenticate.
+**Decision:** place all tests in `tests/` (`tests/architecture/`, `tests/unit/`, `tests/integration/`) and enforce **zero** `*_test.go` files inside `internal/`, `cmd/`, or `scripts/`.
 
 **Reasons:**
 
-- Epic does not offer a public "my games" API for third-party apps
-- legendary is the community reference tool (open source)
-- Auto-downloads to `%LocalAppData%\OpenGameHUB\tools\legendary.exe` if not in PATH or bundled
-
-**Credentials:** `%USERPROFILE%\.config\legendary\user.json` (not `config.json`). Mirrors what legendary does; OpenGameHUB also stores `EpicAccountId` / `EpicDisplayName` in `settings.json` for the UI.
+- Tests exercise exported contracts (`package foo_test`) rather than private internals, discouraging brittle implementation-coupled tests.
+- Keeps production packages clean and makes test coverage boundaries explicit (`-coverpkg=./internal/... ./tests/...`).
 
 ---
 
-## Install Epic via Epic Games Launcher (protocol), not via `legendary install`
+## Pure-Go SQLite (`modernc.org/sqlite`) as local library
 
-**Decision:** when pressing Install on an uninstalled Epic cloud game, open a `com.epicgames.launcher://apps/...?action=install` URL.
-
-**Reasons (explicit in the product):**
-
-- The official launcher handles DRM, updates, and uninstallation
-- `legendary install` downloaded to paths Epic did not always recognize well
-- The app must not block waiting for GB of download — it only triggers the installer and continues
-
-**Implementation:**
-
-- `EpicCloudLibraryProvider` assigns `LaunchSpec.Protocol(protocolUrl)` with namespace:catalog:app from legendary
-- `MainWindowViewModel.LaunchSelectedGame` detects Epic + protocol and calls `EpicLauncherClient.StartInstall`
-- `GetInstallLaunchAttempts` still includes `legendary install` as a **fallback** if the protocol fails
-
----
-
-## Deduplication and platform priority
-
-**Decision:** if two entries share an install path or normalized title, keep the one with higher "priority".
-
-**Approximate order:** Riot > Steam > Ubisoft > EA > … > Epic (lowest).
-
-**Reason:** Epic often appears as a "wrapper" for games that actually belong to Riot, Ubisoft, EA, or Battle.net (`IsEpicWrapperForNativeLauncher`).
-
----
-
-## Stable IDs
-
-**Examples:**
-
-- Installed: `{platform}:path:{hash}` from normalized path
-- Steam cloud: `steam:{appId}`
-- Epic cloud: `epic:legendary:{appName}`
-- EA catalog: `ea:catalog:{softwareId}@{slug}`
-
-**Reason:** favorites and covers in SQLite link by `id`. Changing the ID algorithm would break existing favorites.
-
----
-
-## `LaunchSpec`: three launch types
-
-| Kind | Use |
-|------|-----|
-| `protocol` | `steam://`, `com.epicgames.launcher://`, `uplay://`, etc. |
-| `executable` | Direct path to `.exe` |
-| `launcher-args` | `{launcher_path}\|{arguments}` |
-
-**Reason:** persist in SQLite **how** to launch without coupling the DB to per-platform logic. Interpretation lives in `GameLibraryService`.
-
----
-
-## Cover metadata in layers
-
-**Typical order:** local cover in install folder → disk cache → Steam CDN (if AppId) → IGDB / SteamGridDB / Wikipedia / Riot maps.
-
-**Reason:** minimize paid/rate-limited API calls; work without configuration (Steam CDN and Wikipedia as safety net).
-
-API keys (IGDB, SteamGridDB) are **optional** in Settings.
-
----
-
-## EA: encrypted cache + logs
-
-**Decision:** try to decrypt EA Desktop `InstallInfo` (GameFinder + GPU hardware fingerprint); if that fails, parse EA logs.
-
-**Reason:** EA does not expose a public library API. Local cache is the only reliable channel; logs are a documented fallback in code.
-
-The user can open EA App from an onboarding prompt to force cache refresh (`EaDesktopSyncHelper`). See [ea-desktop.md](ea-desktop.md).
-
----
-
-## Game Pass install: resolve Store big-id from PFN at click time
-
-**Decision:** when pressing Install on an uninstalled Game Pass game, resolve the current
-Store product "big-id" from the package family name (PFN) via the public display-catalog
-lookup, then open `msxbox://game/?productId={bigId}`.
-
-**Reason:** the Xbox title-history API only exposes **legacy numeric** product ids
-(`windowsPhoneProductId` / `modernTitleId`, e.g. `2080211397`). The Xbox app deep link
-expects the modern Store big-id (e.g. `9MWR1NC6VQ6L`); the legacy id makes the app open but
-show *"We couldn't load the content. Confirm you have permission…"*. The PFN is stored
-reliably, so we map PFN → big-id on demand.
-
-**Implementation:**
-
-- `XboxInstallClient.ResolveStoreProductIdAsync(pfn)` → `GET displaycatalog.mp.microsoft.com/v7.0/products/lookup?alternateId=PackageFamilyName&value={pfn}` (public, no auth)
-- Called once at install-click time from `MainWindowViewModel` (not during refresh)
-- On failure returns `null`; `StartInstall` falls back to `ms-windows-store://pdp/?PFN={pfn}`
-- Protocol launches via `UseShellExecute` no longer treat a `null` `Process.Start` result as
-  failure (ShellExecute hands the URI to the packaged app and returns `null` on success)
-
-See [xbox.md](xbox.md#store-product-id-resolution-install-fix).
-
----
-
-## Updater via GitHub Releases
-
-**Decision:** download `OpenGameHUB-Setup-*.exe` and run Inno Setup silently.
+**Decision:** persist the unified library, collections, and saved favorites in `%LocalAppData%\OpenGameHUB\library.db` using `modernc.org/sqlite` with a single connection (`SetMaxOpenConns(1)`) and `PRAGMA cache_size = -2000` (~2 MiB cap).
 
 **Reasons:**
 
-- No proprietary update server
-- Same installer as manual distribution
-- Version comparison by tag (`alpha-0.0.7`, etc.)
+- Instant startup: `LibraryUseCase.LoadCachedGames()` displays the library before any disk or network scan begins.
+- Preserves favorites, collections, custom covers, custom games, and playtime across sessions.
+- 100% schema-compatible with existing `%LocalAppData%\OpenGameHUB\library.db` files and single-file portable.
+- Zero CGO requirement (`CGO_ENABLED=0`).
 
-**Limitation:** only installed builds with embedded version; `dev` / `dotnet run` do not get automatic startup notice.
-
----
-
-## Windows only (for now)
-
-**Decision:** `net8.0-windows`, Registry, `C:\` paths, Xbox Appx, `.exe` installer.
-
-**Reason:** target launchers and their data formats are from the Windows PC ecosystem. Avalonia could be ported, but each integration would need to be redone (see README).
+**Trade-off:** scanning must reconcile with persisted rows (`SyncScannedGames` removes uninstalled/stale rows while re-applying favorites, custom covers, and `PlatformCustom` entries).
 
 ---
 
-## Developer mode
+## Native Go storefront scanners & providers (zero GameLib.NET, zero GameFinder, zero `legendary.exe`)
 
-**Decision:** visible in DEBUG or with `OPENGAMEHUB_DEV=1`.
+**Decision:** implement all 9 storefronts (Steam, Epic, GOG, Ubisoft, EA, Battle.net, Rockstar, Riot, Xbox/Game Pass) directly in pure Go under `internal/providers/*`.
 
-**Reason:** test onboarding, connection reset, and `library.db` deletion without manual scripts. Must not appear in end-user builds by default.
+**Reasons:**
+
+- Eliminates .NET CLR overhead, Python/PyInstaller subprocesses (`legendary.exe`), and third-party runtime dependencies.
+- Full 9-provider scan dropped from ~20–25 s / 305 MB WS down to ~5–6 s / ~5.5 MB WS.
+- Each scanner and cloud provider runs in isolation inside `LibraryUseCase.RefreshLibrary`; if one storefront fails, cached catalog rows for that provider are preserved (`domain.PreserveCatalogEntriesForFailedProviders`) and the rest of the library succeeds.
+
+---
+
+## Native Epic OAuth2 + `com.epicgames.launcher://` install protocol
+
+**Decision:** authenticate directly with Epic Games OAuth2 (`internal/providers/epic/cloud.go`), store tokens encrypted with Windows DPAPI in `%LocalAppData%\OpenGameHUB\epic\tokens.dat` (with one-time non-destructive migration from legacy `~/.config/legendary/user.json`), and trigger installs via `com.epicgames.launcher://apps/...?action=install`.
+
+**Reasons:**
+
+- Eliminates bundling or auto-downloading `legendary.exe`.
+- Delegating installs to the official Epic Games Launcher ensures proper DRM, patching, install paths, and uninstallation without blocking OpenGameHUB on multi-gigabyte downloads.
+
+See [epic-and-legendary.md](epic-and-legendary.md).
+
+---
+
+## Pure-Go ephemeral WebView2 OAuth host (`cmd/ogh-auth`)
+
+**Decision:** run interactive OAuth sign-in (Steam, Epic, Xbox, Battle.net) in a dedicated pure-Go child binary (`tools/auth/ogh-auth.exe`) using direct `ICoreWebView2*` COM vtables (`internal/auth/webview2_windows.go`) and a disposable `%LocalAppData%\OpenGameHUB\AuthProfile\{session}` directory.
+
+**Reasons:**
+
+- WebView2 (`msedgewebview2.exe`) can allocate 150–250 MB while open; isolating it in an ephemeral helper ensures **0 MB resident** memory after sign-in completes or is cancelled.
+- Enforces strict HTTPS + right-to-left DNS allowlists (`internal/auth/policy.go`), disables DevTools/host objects/downloads, caps response reads, and deletes the temporary profile on exit (plus startup orphan cleanup via `AuthUseCase.CleanupOrphanedProfiles()`).
+
+See [auth-browser-security.md](auth-browser-security.md).
+
+---
+
+## Deduplication, platform priority & multi-store grouping
+
+**Decision:**
+1. `domain.FilterEpicWrappers` and `domain.Deduplicate` collapse duplicate entries sharing an install path, catalog ID, or normalized title using `Platform.Priority()`:
+   `Riot (100) > Steam (95) > Ubisoft (90) > EA (88) > GOG (80) > Battle.net (75) > Rockstar (70) > Game Pass (68) > Epic (60) > Custom (10)`.
+2. `domain.GroupByTitle` groups distinct multi-store copies of the same title under a primary `UnifiedGame` with `AlternateListings` so users see one card and can pick their preferred storefront when launching.
+
+**Reason:** Epic frequently acts as a wrapper for native Riot/Ubisoft/EA titles, and many players own the same game across Steam, Epic, GOG, and Game Pass.
+
+---
+
+## Stable IDs & `LaunchSpec`
+
+**Decision:**
+- Every game gets a deterministic, platform-prefixed ID (e.g. `steam:{appId}`, `epic:legendary:{appName}`, `gamepass:catalog:{pfn}`, `{slug}:path:{hash}`, `custom:{slug}-{hash}`). Favorites, collections, and cover cache filenames key off `Id`, so formats remain stable across upgrades.
+- `LaunchSpec` stores a single `(Kind, Value)` pair (`protocol`, `executable`, or `launcher-args`) in SQLite so persistence stays decoupled from launcher execution (`internal/launcher/launcher.go`).
+
+---
+
+## Layered cover resolution (`CoverSource` chain)
+
+**Decision:** `internal/covers/metadata.go` (`MetadataService`) resolves covers in layers via injected `[]application.CoverSource` plus generic fallbacks: local folder / disk cache -> Steam local cache -> transient `CatalogCoverUrl` -> Steam CDN / Battle.net / Riot / Rockstar / Steam Store API -> optional IGDB & SteamGridDB -> Wikipedia fallback, normalizing downloaded images to 600×900 JPEG.
+
+**Reason:** minimizes rate-limited API calls, works out-of-the-box with zero API keys, and keeps `internal/covers` decoupled from `internal/providers/*` and `internal/storage`.
+
+---
+
+## Pure-Go EA Desktop `IS` decryption (zero WMI)
+
+**Decision:** decrypt EA Desktop's local encrypted `InstallInfo` (`IS`) cache directly in Go (`internal/providers/ea/crypto.go`, `hwinfo_windows.go`, `cpuid_amd64.s`) using Win32 `GetVolumeInformationW`, SMBIOS `GetSystemFirmwareTable('RSMB')`, amd64 `CPUID`, and `cfgmgr32.dll` (`CM_Get_Device_ID_ListW`), with EA log parsing as fallback.
+
+**Reason:** EA offers no public third-party library API; replacing WMI (`Win32_VideoController`) and `GameFinder` with direct Win32/SMBIOS/CPUID calls removed both .NET and slow COM/WMI overhead. See [ea-desktop.md](ea-desktop.md).
+
+---
+
+## Game Pass install: on-demand PFN -> Store big-id resolution
+
+**Decision:** when installing an uninstalled Game Pass title, `LibraryUseCase.LaunchAndRecord` invokes `xbox.LaunchTargetResolver` (`ResolveStoreProductId`) to map the Package Family Name (PFN) to the Microsoft Store big-id via `displaycatalog.mp.microsoft.com`, then opens `msxbox://game/?productId={bigId}` (falling back to `ms-windows-store://pdp/?PFN={pfn}`).
+
+**Reason:** Xbox title-history APIs expose legacy numeric IDs that fail inside `msxbox://`; resolving PFN -> big-id on click keeps refresh fast while ensuring working deep links. See [xbox.md](xbox.md).
+
+---
+
+## Verified GitHub Releases updater & Inno Setup 6
+
+**Decision:** query `api.github.com/repos/Davidjc13/OpenGameHUB/releases?per_page=30`, require an HTTPS GitHub host and a matching `.sha256` sidecar, verify SHA-256 before executing anything, and run the per-user Inno Setup 6 installer silently via a detached `apply-update.cmd` relaunch script.
+
+**Reason:** no custom update infrastructure required, identical artifact for manual and in-app updates, and cryptographic integrity enforcement before execution. See [app-updater.md](app-updater.md).
+
+---
+
+## Windows-only focus & Developer mode
+
+- **Windows-only:** all target PC game launchers, Registry keys, DPAPI, `.GamingRoot`/Appx, XInput, CoreAudio, and WebView2 COM target Windows 10/11 x64. See [windows-specific.md](windows-specific.md).
+- **Developer mode:** gated behind `OPENGAMEHUB_DEV=1` (or `-bench-seconds > 0` for the metrics overlay) so diagnostic reset actions and live memory metrics stay hidden in regular end-user sessions. See [developer-mode.md](developer-mode.md).

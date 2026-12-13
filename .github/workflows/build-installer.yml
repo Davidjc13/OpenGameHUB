@@ -28,64 +28,59 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          dotnet-version: 8.0.x
+          go-version-file: go.mod
 
-      - name: Restore
-        shell: pwsh
-        run: dotnet restore OpenGameHUB.sln
-
-      - name: Lint (format)
+      - name: Format check (gofmt)
         shell: pwsh
         run: |
-          git config --local core.autocrlf false
-          dotnet format OpenGameHUB.sln --verify-no-changes --verbosity minimal
+          $unformatted = @(gofmt -l .) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($unformatted.Count -gt 0) {
+            Write-Host "The following Go files are not formatted with gofmt:" -ForegroundColor Red
+            $unformatted | ForEach-Object { Write-Host "  $_" }
+            exit 1
+          }
 
-      - name: Build
+      - name: Go vet
         shell: pwsh
-        run: dotnet build OpenGameHUB.sln -c Release --no-restore
+        run: go vet ./...
 
       - name: Test with coverage
         shell: pwsh
         run: |
-          dotnet test OpenGameHUB.sln -c Release --no-build `
-            --settings coverlet.runsettings `
-            --collect:"XPlat Code Coverage" `
-            --results-directory ./coverage/raw `
-            --verbosity normal
+          $env:CGO_ENABLED = "0"
+          New-Item -ItemType Directory -Force -Path ./coverage | Out-Null
+          go test -count 1 -coverpkg "./internal/..." -coverprofile "coverage/coverage.out" ./tests/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Coverage report
         shell: pwsh
         run: |
-          dotnet tool install -g dotnet-reportgenerator-globaltool
-          $reports = @(
-            Get-ChildItem -Path ./coverage/raw -Recurse -Filter coverage.cobertura.xml -ErrorAction SilentlyContinue
-            Get-ChildItem -Path ./tests/OpenGameHUB.Tests/TestResults -Recurse -Filter coverage.cobertura.xml -ErrorAction SilentlyContinue
-          ) | Sort-Object LastWriteTime -Descending
-          if ($reports.Count -eq 0) { throw "No coverage files found." }
-          reportgenerator `
-            -reports:$reports[0].FullName `
-            -targetdir:./coverage/report `
-            -reporttypes:"TextSummary;HtmlInline_AzurePipelines;Cobertura"
-          Get-Content ./coverage/report/Summary.txt
+          go tool cover -func "coverage/coverage.out" | Set-Content -Path ./coverage/summary.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go tool cover -html "coverage/coverage.out" -o ./coverage/coverage.html
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content ./coverage/summary.txt
 
       - name: Prepare PR coverage comment
         if: github.event_name == 'pull_request'
         shell: pwsh
         run: |
-          $summary = (Get-Content ./coverage/report/Summary.txt -Raw).TrimEnd()
+          $summary = (Get-Content ./coverage/summary.txt -Raw).TrimEnd()
+          $totalLine = (Get-Content ./coverage/summary.txt | Select-Object -Last 1).Trim()
           $nl = [Environment]::NewLine
           $body = @(
             '## Test coverage',
             '',
-            'Scope: types listed in `coverlet.runsettings` (minimum **70%** line coverage).',
+            "Total: ``$totalLine``",
             '',
-            'Download the full HTML report from the **coverage-report** workflow artifact.',
+            'Download the full HTML report (`coverage.html`) from the **coverage-report** workflow artifact.',
             '',
             '<details>',
-            '<summary>Summary.txt</summary>',
+            '<summary>summary.txt</summary>',
             '',
             '```text',
             $summary,
@@ -93,21 +88,80 @@ jobs:
             '',
             '</details>'
           ) -join $nl
-          Set-Content -Path ./coverage/report/pr-comment.md -Value $body -Encoding utf8
+          Set-Content -Path ./coverage/pr-comment.md -Value $body -Encoding utf8
 
       - name: Comment coverage on PR
         if: github.event_name == 'pull_request'
         uses: marocchino/sticky-pull-request-comment@v2
         with:
           header: coverage
-          path: coverage/report/pr-comment.md
+          path: coverage/pr-comment.md
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
-          path: coverage/report/
+          path: coverage/
+          if-no-files-found: error
+
+      - name: Build verification
+        shell: pwsh
+        run: |
+          .\publish-go.ps1 -AppVersion ci -OutputDir .\publish\win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          New-Item -ItemType Directory -Force -Path .\bin | Out-Null
+          go build -trimpath -ldflags="-s -w" -o .\bin\ogh-diag.exe ./cmd/ogh-diag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  installer-check:
+    name: Installer Check
+    needs: ci
+    if: github.ref_type != 'tag'
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: .\build-installer.ps1 -AppVersion ci -SkipWingetInstall -SkipSign
+
+      - name: Verify installer artifacts
+        shell: pwsh
+        run: |
+          foreach ($artifact in @('.\dist\OpenGameHUB-Setup-ci.exe', '.\dist\OpenGameHUB-Setup-ci.exe.sha256')) {
+            if (-not (Test-Path -LiteralPath $artifact)) {
+              throw "Expected installer artifact not found: $artifact"
+            }
+            $item = Get-Item -LiteralPath $artifact
+            if ($item.Length -le 0) {
+              throw "Expected installer artifact is empty: $artifact"
+            }
+            Write-Host "Verified $artifact ($($item.Length) bytes)"
+          }
+
+      - name: Upload CI installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenGameHUB-Setup-ci
+          path: |
+            dist/OpenGameHUB-Setup-ci.exe
+            dist/OpenGameHUB-Setup-ci.exe.sha256
           if-no-files-found: error
 
   publish:
@@ -124,10 +178,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          dotnet-version: 8.0.x
+          go-version-file: go.mod
 
       - name: Install Inno Setup
         shell: pwsh
@@ -192,25 +246,29 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign OpenGameHUB.exe (Azure Trusted Signing)
+      - name: Sign application executables (Azure Trusted Signing)
         if: steps.signing.outputs.azure == 'True'
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
           signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
-          files: ${{ github.workspace }}\publish\win-x64-release\OpenGameHUB.exe
+          files: ${{ github.workspace }}\publish\win-x64\OpenGameHUB.exe, ${{ github.workspace }}\publish\win-x64\tools\auth\ogh-auth.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      - name: Sign OpenGameHUB.exe (PFX)
+      - name: Sign application executables (PFX)
         if: steps.signing.outputs.azure != 'True' && steps.signing.outputs.pfx == 'True'
         env:
           AUTHENTICODE_PFX_BASE64: ${{ secrets.AUTHENTICODE_PFX_BASE64 }}
           AUTHENTICODE_PFX_PASSWORD: ${{ secrets.AUTHENTICODE_PFX_PASSWORD }}
         shell: pwsh
-        run: .\scripts\sign-authenticode.ps1 -Required -Files "$pwd\publish\win-x64-release\OpenGameHUB.exe"
+        run: |
+          .\scripts\sign-authenticode.ps1 -Required -Files @(
+            "$pwd\publish\win-x64\OpenGameHUB.exe",
+            "$pwd\publish\win-x64\tools\auth\ogh-auth.exe"
+          )
 
       - name: Build installer
         env:
@@ -225,8 +283,7 @@ jobs:
           endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
           signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
-          files-folder: ${{ github.workspace }}\dist
-          files-folder-filter: exe
+          files: ${{ github.workspace }}\dist\OpenGameHUB-Setup-${{ steps.version.outputs.version }}.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256

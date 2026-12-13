@@ -9,10 +9,7 @@ import (
 
 	"gioui.org/app"
 
-	"github.com/Davidjc13/OpenGameHUB/internal/auth"
-	"github.com/Davidjc13/OpenGameHUB/internal/library"
 	"github.com/Davidjc13/OpenGameHUB/internal/logging"
-	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 	"github.com/Davidjc13/OpenGameHUB/internal/ui"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
@@ -38,6 +35,10 @@ func recoverAndReportCrash(bench bool) {
 }
 
 func main() {
+	// Ensure process-wide Per-Monitor V2 DPI awareness before Gio creates its window
+	// (prevents Windows mixed-mode DPI virtualization from scaling WM_POINTERUPDATE drag coords).
+	winapi.EnablePerMonitorV2DPI()
+
 	// Aggressive low-memory profile for desktop launcher
 	debug.SetGCPercent(25)
 	debug.SetMemoryLimit(32 << 20)
@@ -55,24 +56,21 @@ func main() {
 
 	logging.Infof("OpenGameHUB starting (version=%s)", Version)
 
-	// Remove any orphaned WebView2 AuthProfile directories left behind by a previous crash
-	auth.CleanupOrphanedProfiles()
-
-	db, err := storage.OpenGameDatabase(*dbPath)
+	services, cleanup, err := wireAppServices(*dbPath)
 	if err != nil {
-		logging.Errorf("failed to open library database: %v", err)
+		logging.Errorf("failed to initialize application services: %v", err)
 		fmt.Fprintf(os.Stderr, "failed to open library database: %v\n", err)
 		if *benchSec == 0 {
 			winapi.ShowErrorMessageBox("OpenGameHUB", "Failed to open library database:\n"+err.Error())
 		}
 		os.Exit(1)
 	}
-	defer db.Close()
+	defer cleanup()
 
-	settings := storage.NewSettingsService("", "")
-	svc := library.NewService(db, settings)
+	// Remove any orphaned WebView2 AuthProfile directories left behind by a previous crash
+	services.Auth.CleanupOrphanedProfiles()
 
-	gui := ui.NewApp(svc)
+	gui := ui.NewApp(services)
 	gui.LoadInitial()
 
 	go func() {

@@ -1,348 +1,150 @@
 # Auth browser security model
 
-OpenGameHUB uses an embedded **WebView2** window for **account setup** with external platforms (Microsoft/Xbox, Epic, Steam). The browser exists to let the user sign in on the provider’s pages; the app never reads usernames or passwords and never injects script into those pages.
+OpenGameHUB uses a **pure-Go, ephemeral WebView2 COM helper process** (`tools/auth/ogh-auth.exe`, built from `cmd/ogh-auth` + `internal/auth`) for interactive account sign-in with external platforms (Xbox/Microsoft, Epic Games, Steam, and Battle.net). The browser exists solely to let the user sign in on the provider's official pages, capture the OAuth authorization code (or Steam Web API key), close immediately, and erase its temporary browser profile.
 
-This document explains **what we defend against**, **how each control is implemented**, and **whether it matches common secure practice** for desktop launchers.
-
----
-
-## Threat model (what we care about)
-
-
-| Threat                         | Goal                                                                                                            |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| **Session bleed**              | Auth cookies must not mix with the user’s normal Edge profile or persist longer than needed.                    |
-| **Open navigation**            | A compromised or malicious page must not redirect the WebView to arbitrary URLs (phishing, token exfiltration). |
-| **Bridge attacks**             | Web pages must not call into .NET (`AddHostObjectToScript`) or run our code via `ExecuteScriptAsync`.           |
-| **Over-collection**            | We must not scrape credentials, form fields, or page DOM—only the OAuth **authorization code** at the callback. |
-| **Secret storage**             | Tokens and API keys must not sit in plaintext `settings.json` or SQLite.                                        |
-| **Expanded attack surface**    | DevTools, downloads, pop-ups, and keyboard shortcuts are unnecessary for login and increase risk.               |
-| **Binary reverse engineering** | Embedded `client_id` values are public by design; **client secrets must never ship in the app**.                |
-
-
-We do **not** try to make WebView2 “as safe as a static web page.” We try to make it **as small and short-lived as possible** for one job: complete OAuth and close.
+Because `ogh-auth.exe` runs out-of-process and exits right after sign-in, **`OpenGameHUB.exe` retains 0 MB of WebView2 / Chromium overhead** in memory once authentication completes.
 
 ---
 
+## Threat model
 
+| Threat | Defense goal |
+|--------|--------------|
+| **Session bleed** | Auth cookies must never mix with the user's normal Edge profile or persist after sign-in closes. |
+| **Open navigation** | A compromised or unexpected redirect must never navigate the WebView outside the provider's strict HTTPS allowlist. |
+| **Script / COM bridge attacks** | Web pages must never call into host code (`AreHostObjectsAllowed = 0`) and the host must never inject JS (`ExecuteScript` / `AddScriptToExecuteOnDocumentCreated` are never bound or called). |
+| **Over-collection** | Never read password fields, cookies, or arbitrary DOM — capture only the OAuth authorization code (or Steam API key on `/dev/apikey`). |
+| **Memory DoS via responses** | Cap every inspected `IStream` HTTP response body at **1 MiB** (`MaxResponseBytes`). |
+| **Secret storage** | Store all OAuth tokens and API keys encrypted with Windows DPAPI (`CurrentUser`), never plaintext in `settings.json` or SQLite. |
+| **Expanded browser surface** | Disable DevTools, context menus, browser accelerator keys, status bar, zoom, built-in error pages, pop-ups, and file downloads. |
+| **Secret leakage in logs** | Redact tokens, authorization codes, API keys, and auth headers centrally in `internal/logging/log.go`. |
 
-## Architecture (happy path)
+---
+
+## Architecture (ephemeral child process)
 
 ```mermaid
 sequenceDiagram
     participant User
-    participant App as OpenGameHUB
-    participant WV as WebView2_AuthProfile
-    participant IdP as IdentityProvider
+    participant App as OpenGameHUB.exe (AuthUseCase)
+    participant Host as ogh-auth.exe (Pure-Go COM + WebView2)
+    participant IdP as Identity Provider
 
-    User->>App: Connect account
-    App->>App: Create isolated AuthProfile folder
-    App->>WV: Open EmbeddedBrowserWindow
-    WV->>IdP: Navigate to StartUrl
-    User->>IdP: Sign in in provider UI
-    IdP->>WV: Redirect or API redirect response
-    WV->>App: Capture authorization code only
-    App->>WV: Close WebView, delete AuthProfile
-    App->>IdP: Exchange code for tokens via HTTP
-    App->>App: Store tokens with DPAPI
+    User->>App: Click Connect Account
+    App->>App: CleanupOrphanedProfiles()
+    App->>Host: Spawn ogh-auth.exe --provider ... --url ... [--state ...]
+    Host->>Host: Create AuthProfile/{32-hex} & load EmbeddedBrowserWebView.dll
+    Host->>IdP: Navigate to allowlisted HTTPS startURL
+    User->>IdP: Sign in on official IdP page
+    IdP->>Host: Redirect (Xbox) or allowlisted response (Epic/Steam)
+    Host->>Host: Extract code/key only (<= 1 MiB IStream cap)
+    Host->>Host: Teardown COM, remove AuthProfile/{hex} (with retries)
+    Host-->>App: Single JSON HostResult line on stdout & exit
+    App->>IdP: Exchange code for tokens via native Go net/http
+    App->>App: Persist tokens via Windows DPAPI
 ```
 
+### Source files
 
+| File | Role |
+|------|------|
+| `cmd/ogh-auth/main.go` | Entry point delegating to `auth.RunAuthHostCLI(os.Args[1:])` (built as `tools/auth/ogh-auth.exe`, `CGO_ENABLED=0`) |
+| `internal/auth/cli.go` | Flag parsing (`--provider`, `--url`, `--state`, `--title`), startup HTTPS allowlist check, random 16-byte hex `AuthProfile/{hex}` creation & retry cleanup, JSON stdout writer |
+| `internal/auth/webview2_windows.go` | Pure-Go Win32 window + COM vtable calls into Evergreen `EmbeddedBrowserWebView.dll` (`CreateWebViewEnvironmentWithOptionsInternal`), hardened `ICoreWebView2Settings`/`Settings3`, event handlers, and capped `IStream` reader |
+| `internal/auth/capture.go` | `CaptureSession`: navigation allowlist enforcement, redirect/response routing, 1 MiB `MaxResponseBytes` cap |
+| `internal/auth/policy.go` | `ParseAuthURL` (strict HTTPS), `IsHostAllowed` (right-to-left DNS-label suffix matching), `PathMatches` (whole-segment), provider allowlists, and Xbox/Epic/Steam extractors |
+| `internal/auth/client.go` | `RunIsolatedAuth` (5-minute timeout, executable lookup via `OPENGAMEHUB_AUTH_HOST_PATH` or `tools/auth/ogh-auth.exe`) and `CleanupOrphanedProfiles` |
+| `internal/auth/adapter.go` | `HostRunner` implementing `application.AuthHostRunner` |
 
-**Entry points**
-
-
-| Platform         | Service                              | Strategy                                                           |
-| ---------------- | ------------------------------------ | ------------------------------------------------------------------ |
-| Xbox / Microsoft | `XboxAuthService.SignInAsync`        | `XboxAuthCaptureStrategy`                                          |
-| Epic             | `SettingsViewModel.ConnectEpicAsync` | `EpicAuthCaptureStrategy` → `LegendaryClient.RunAuthWithCodeAsync` |
-| Steam            | `SteamSetupViewModel.SignInWithBrowserAsync` | `SteamAuthCaptureStrategy` → `TestAndSaveAsync`              |
-
-
-**Core files**
-
-
-| Area                 | Files                                                                     |
-| -------------------- | ------------------------------------------------------------------------- |
-| Browser host         | `Views/EmbeddedBrowser/WebView2Host.cs`                                   |
-| Session profile      | `Infrastructure/Browser/WebView2AuthProfile.cs`                           |
-| Domain policy        | `Infrastructure/Browser/AuthHostPolicy.cs`                                |
-| Orchestration        | `Services/Auth/EmbeddedBrowserService.cs`                                 |
-| Per-provider capture | `Services/Auth/*AuthCaptureStrategy.cs`                                   |
-| UI                   | `ViewModels/EmbeddedBrowserViewModel.cs`, `Views/EmbeddedBrowserWindow.*` |
-
-
-**Fallback when WebView2 runtime is missing**
-
-- **Xbox:** system browser + manual paste (`XboxPasteAuthWindow`) — same code extraction, worse UX, user must not paste URLs into untrusted places.
-- **Epic:** `legendary auth` opens its own browser flow.
-- **Steam:** system browser via “Open API key page” when WebView2 is missing.
-
-**Steam** uses the embedded browser when WebView2 is available: login + API key registration happen on `steamcommunity.com`, and the app reads the Steam ID and API key from **HTML responses** (not JavaScript injection). Manual paste remains as fallback. See [storage-and-settings.md](storage-and-settings.md).
+**Fallback if WebView2 / `ogh-auth.exe` is unavailable:** `application.AuthUseCase` opens the provider's authorize URL in the user's default system browser.
 
 ---
 
+## Security controls
 
+### 1. Isolated disposable WebView2 profile
 
-## Controls vs. vulnerabilities
+- Each invocation allocates a random 128-bit hex directory: `%LocalAppData%\OpenGameHUB\AuthProfile\{32-hex}\`.
+- `webview2_windows.go` locates Microsoft's Evergreen WebView2 Runtime (`EmbeddedBrowserWebView.dll` under `{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`) and calls `CreateWebViewEnvironmentWithOptionsInternal(1, 0, profileDir, nil, handler)` — never touching the user's Edge profile.
+- On window close (success, cancel, or error), `teardownCOM()` closes the controller and releases COM references, and `removeDirWithRetry` deletes `AuthProfile/{hex}` (up to 8 attempts with 150 ms backoff).
+- **Orphan cleanup**: `CleanupOrphanedProfiles()` runs both on `OpenGameHUB.exe` startup (`cmd/opengamehub/main.go`) and before every `RunIsolatedAuth` invocation so crashes cannot leave cookies behind.
 
+### 2. Strict HTTPS & DNS-label host allowlist (`policy.go`)
 
+- `ParseAuthURL` rejects anything that is not an absolute `https://` URL with a non-empty hostname (`http:`, `javascript:`, `data:`, `file:`, relative paths are all blocked).
+- `IsHostAllowed` compares DNS labels **right-to-left** (case-insensitive) so `epicgames.com` allows `www.epicgames.com` but rejects `evilepicgames.com` and `epicgames.com.evil.tld`.
+- `PathMatches` compares URL path segments whole-segment, case-insensitively (so `/dev/apikey-evil` never matches `/dev/apikey`).
+- Both `NavigationStarting` (cancels disallowed navigations) and `WebResourceResponseReceived` (ignores disallowed responses) enforce the allowlist.
 
-### 1. Isolated WebView2 profile
+| Provider | Allowlisted HTTPS hosts (`internal/auth/policy.go`) |
+|----------|-----------------------------------------------------|
+| `xbox` | `login.live.com`, `login.microsoftonline.com`, `account.live.com`, `signup.live.com` |
+| `epic` | `epicgames.com`, `unrealengine.com` *(note: `legendary.gl` has been completely removed)* |
+| `steam` | `steamcommunity.com`, `steampowered.com` |
+| `battlenet` | `battle.net`, `blizzard.com` |
 
-**Risk:** Reusing the user’s Edge profile would expose existing cookies, extensions, and saved passwords to the login surface (and leave auth cookies behind after logout).
+### 3. Zero JavaScript execution & zero host objects
 
-**Implementation**
+`webview2_windows.go` explicitly sets `AreHostObjectsAllowed = 0` and never binds or invokes `ExecuteScript`, `AddScriptToExecuteOnDocumentCreated`, or `AddHostObjectToScript`.
 
-- Each auth session uses `%LocalAppData%\OpenGameHUB\AuthProfile\{guid}\` via `WebView2AuthProfile.CreateSessionFolder()`.
-- `CoreWebView2Environment.CreateAsync(null, userDataFolder)` — **not** the shared Evergreen user profile.
-- Folder is deleted in a `finally` block after the dialog closes (`DeleteSessionFolder`), success or cancel.
-- **Orphan cleanup:** `CleanupOrphanedProfiles()` runs at app startup (`App.OnFrameworkInitializationCompleted`) and again before each new session, so a crash or hard kill during login cannot leave cookies on disk.
+### 4. Hardened WebView2 surface (`onControllerCreated`)
 
----
+| Setting / Event | Hardened state |
+|-----------------|----------------|
+| `AreDevToolsEnabled` | `0` (disabled) |
+| `AreDefaultContextMenusEnabled` | `0` (disabled) |
+| `AreBrowserAcceleratorKeysEnabled` (`Settings3`) | `0` (disabled) |
+| `AreHostObjectsAllowed` | `0` (disabled) |
+| `IsStatusBarEnabled` | `0` (disabled) |
+| `IsZoomControlEnabled` | `0` (disabled) |
+| `IsBuiltInErrorPageEnabled` | `0` (disabled) |
+| `NewWindowRequested` | `Handled = 1` (pop-ups blocked) |
+| `DownloadStarting` (`ICoreWebView2_4`) | `Cancel = 1`, `Handled = 1` (downloads blocked) |
 
+### 5. Minimal callback-only capture + 1 MiB `IStream` cap
 
+| Provider | Capture point | Extracted artifact |
+|----------|---------------|--------------------|
+| **Xbox** | `NavigationStarting` on `login.live.com/oauth20_desktop.srf` | Query param `code` **only after** `state` matches expected CSRF state (`ExtractXboxAuthCode`); cancels navigation and closes window immediately |
+| **Epic** | `WebResourceResponseReceived` on `/id/api/redirect` (≤ 1 MiB) | JSON field `authorizationCode` only (`ExtractEpicAuthCode`) |
+| **Steam** | `WebResourceResponseReceived` on `steamcommunity.com` / `/dev/apikey` (≤ 1 MiB) | `g_steamID` (17 digits) + 32-hex API key on `/dev/apikey` (`ExtractSteamCredentials`); closes once both are captured |
 
-### 2. Domain allowlist
+All token exchanges (`xbox.CloudClient.CompleteLogin`, `epic.CloudClient.CompleteLogin`) and API validations (`steam.AccountGateway.VerifyCredentials`) run **outside** `ogh-auth.exe` in native Go `net/http`.
 
-**Risk:** After login, providers redirect across several hosts; without a bound, a bug or malicious content could navigate to an attacker URL inside our WebView.
+### 6. Xbox PKCE (S256) + CSRF `state`
 
-**Implementation**
+`xbox.CreateOAuthSession()` generates a 32-byte random CSRF `state` and a 64-byte random PKCE `code_verifier` (with `S256` `code_challenge`). `ogh-auth.exe` validates `state` on redirect, and `CompleteLogin` submits `code_verifier` to `login.live.com/oauth20_token.srf` purely from memory.
 
-- Each `IAuthCaptureStrategy` defines `AllowedHosts`.
-- Every URL is parsed once through `AuthUrl.TryParse`, which **requires an absolute HTTPS URL** (scheme checked explicitly); non-HTTPS, relative or malformed URLs are rejected before any host/path logic.
-- Host membership uses `AuthHostPolicy`, which compares **DNS labels right-to-left** with `OrdinalIgnoreCase` (never `EndsWith` on the raw string). So `steamcommunity.com` allows `store.steamcommunity.com` but rejects `evilsteamcommunity.com` and `steamcommunity.com.evil.tld`.
-- Path checks use `AuthUrl.PathMatches` (whole-segment, case-insensitive) instead of `Contains`, so `/dev/apikey-evil` does not match `/dev/apikey`.
-- `WebView2Host` cancels `NavigationStarting` and ignores `WebResourceResponseReceived` whenever those checks fail.
+### 7. Windows DPAPI token & secret storage
 
-**Current allowlists**
+All long-lived credentials are encrypted via `winapi.ProtectData` / `winapi.UnprotectData` (`CryptProtectData` / `CryptUnprotectData`, `CurrentUser` scope):
 
+| Secret | Storage path | Store type |
+|--------|--------------|------------|
+| Xbox Live OAuth & XSTS tokens | `%LocalAppData%\OpenGameHUB\xbox\login.dat`, `xsts.dat` | `storage.XboxTokenStore` |
+| Epic Games OAuth2 tokens | `%LocalAppData%\OpenGameHUB\epic\tokens.dat` | `storage.EpicTokenStore` |
+| Steam API key, IGDB Client Secret, SteamGridDB API key | `%LocalAppData%\OpenGameHUB\secrets.dat` | `storage.SecretsStore` (versioned JSON envelope) |
 
-| Provider | Hosts                                                          |
-| -------- | -------------------------------------------------------------- |
-| Xbox     | `login.live.com`, `login.microsoftonline.com`, `account.live.com`, `signup.live.com` |
-| Epic     | `legendary.gl`, `epicgames.com`, `unrealengine.com`            |
-| Steam    | `steamcommunity.com`, `steampowered.com`                         |
+Display metadata (`EpicAccountId`, `EpicDisplayName`, `XboxGamertag`, `BattleNetDisplayName`, `SteamId`) lives in `settings.json` with **zero tokens or secrets**.
 
-The broad `microsoft.com` entry was removed: login navigations stay within the four Live/Entra hosts above, and static resources (`*.msauth.net`, `*.msftauth.net` CDNs) are fetched as sub-resources, not top-level/frame navigations, so `NavigationStarting` never blocks them.
+### 8. Log sanitization
 
-
-
-
----
-
-
-
-### 3. No JavaScript injection
-
-**Risk:** `ExecuteScriptAsync` / `AddScriptToExecuteOnDocumentCreated` let our app run code in the page context—useful for scraping but dangerous if the page is hostile and increases blast radius.
-
-**Implementation**
-
-- `ExecuteScriptAsync` is **not exposed** on `WebView2Host`.
-- `IAuthCaptureStrategy` has no DOM capture path.
-- Epic’s `authorizationCode` is read from the **HTTP response body** of the provider redirect (`WebResourceResponseReceived` → `TryCaptureFromResponse`), not from `document.body`.
-- The response body read is **capped at 1 MiB** (`EmbeddedBrowserViewModel.ReadCappedAsync`), so a large or hostile response cannot exhaust memory in the capture path.
-
-
-
----
-
-
-
-### 4. No .NET host objects
-
-**Risk:** `AddHostObjectToScript` exposes arbitrary .NET surface to JavaScript (historical RCE/phishing vectors in embedded browsers).
-
-**Implementation**
-
-- Never called; documented in `WebView2Host.InitializeAsync`.
-- No host object registration API is wrapped.
-
-
+`internal/logging/log.go` (`logging.Sanitize`) strips `access_token=`, `refresh_token=`, `id_token=`, `code=`, `code_verifier=`, `api_key=`, `apikey=`, `key=`, `client_secret=`, `password=`, `token=`, `Bearer ...`, and `XBL3.0 ...` from every line written to `app.log`.
 
 ---
 
+## Developer guardrails
 
-
-### 5. Capture only the OAuth callback
-
-**Risk:** Reading the whole page or arbitrary URLs can pull PII or unrelated tokens.
-
-**Implementation**
-
-
-| Provider | Capture point                                             | What is extracted                                                  |
-| -------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
-| Xbox     | Navigation to `login.live.com/oauth20_desktop.srf?code=…` | Query param `code` after `state` match (`XboxAuthService.TryExtractAuthorizationCode`) |
-| Epic     | Response to URL containing `/id/api/redirect`             | JSON field `authorizationCode` only                                |
-| Steam    | HTML response from `steamcommunity.com` pages             | `g_steamID` script variable + API key on `/dev/apikey` (`SteamAuthCaptureStrategy`) |
-
-After capture, the dialog closes immediately (or stays open for Steam until both Steam ID and API key are present); token exchange / validation runs **outside** the WebView (`XboxAccountClient.CompleteLoginAsync`, `legendary auth --code`, `SteamWebApiService.TestConnectionAsync`).
+1. **Never** add `ExecuteScript`, `AddScriptToExecuteOnDocumentCreated`, or `AddHostObjectToScript` to `internal/auth/webview2_windows.go`.
+2. **Never** widen provider host allowlists in `internal/auth/policy.go` without auditing the provider's exact OAuth redirect chain.
+3. **Never** persist `%LocalAppData%\OpenGameHUB\AuthProfile\` across sessions.
+4. **Never** write OAuth tokens or API keys to `settings.json` or `library.db`.
 
 ---
 
-
-
-### 6. Never store user credentials
-
-**Risk:** Logging or persisting username/password from the login form.
-
-**Implementation**
-
-- Strategies return only `string` authorization codes (or null).
-- No code path reads password inputs or general page content.
-- `IAuthCaptureStrategy` is documented to forbid returning credentials.
-- **No secret logging:** the application ships without a logger (only Avalonia’s `LogToTrace` for UI diagnostics). No code path writes `authorization_code`, `access_token`, `refresh_token` or Steam API keys to console, trace, or files — the captured value lives only in memory and is passed straight to the token exchange / `legendary --code` / `SteamWebApiService`. The Epic code is handed to `legendary` as a process argument (not logged) with `CreateNoWindow`, and `RunAsync` only surfaces `stderr` on failure (never the code).
-
-**Practice?** Yes — desktop apps should use OAuth and treat the IdP login form as a black box.
-
----
-
-
-
-### 7. Token storage (DPAPI)
-
-**Risk:** Tokens in `settings.json`, SQLite, or logs are readable by other users/processes or leak in backups.
-
-**Implementation**
-
-
-| Secret                           | Store                                       | Mechanism                                          |
-| -------------------------------- | ------------------------------------------- | -------------------------------------------------- |
-| Xbox Live / XSTS tokens          | `%LocalAppData%\OpenGameHUB\xbox\*.dat`     | `XboxTokenStore` — DPAPI `CurrentUser`             |
-| Steam API key, IGDB, SteamGridDB | `%LocalAppData%\OpenGameHUB\secrets.dat`    | `SettingsSecretsStore` — DPAPI                     |
-| Epic session for CLI             | `%USERPROFILE%\.config\legendary\user.json` | **Managed by legendary** (not DPAPI-wrapped by us) |
-| Epic display metadata            | `settings.json`                             | Account id + display name only (no tokens)         |
-
-
-After OAuth, Xbox tokens never pass through the WebView layer again.
-
----
-
-
-
-### 8. Minimal browser surface
-
-**Risk:** DevTools, downloads, new windows, and context menus let users or scripts exfiltrate data or debug sensitive sessions.
-
-**Implementation** (`WebView2Host` settings and handlers)
-
-
-| Feature                                 | Setting / handler                          |
-| --------------------------------------- | ------------------------------------------ |
-| DevTools                                | `AreDevToolsEnabled = false`               |
-| Context menu                            | `AreDefaultContextMenusEnabled = false`    |
-| Accelerator keys (F12, etc.)            | `AreBrowserAcceleratorKeysEnabled = false` |
-| Status bar / zoom / built-in error page | Disabled                                   |
-| New window / tab                        | `NewWindowRequested` → `Handled = true`    |
-| Downloads                               | `DownloadStarting` → `Cancel = true`       |
-
-
-Script dialogs remain enabled so legitimate IdP pages that use `alert`/`confirm` still work.
-
----
-
-
-
-### 9. No embedded client secrets (critical)
-
-**Risk:** Shipping `client_secret` or HTTP Basic credentials in the binary allows anyone with a disassembler to impersonate the app.
-
-**Implementation**
-
-- Xbox uses a **public** desktop `client_id` with the standard Microsoft redirect (`oauth20_desktop.srf`) — no secret in `XboxAccountClient`.
-- Epic auth delegates token exchange to **legendary**, which implements Epic’s public client flow.
-- Steam Web API key is **user-generated** and stored in DPAPI after manual entry—not embedded.
-
----
-
-
-
-### 10. PKCE + `state` on the Xbox flow
-
-**Risk:** Without a CSRF binding, a fabricated `?code=` redirect could inject an attacker-controlled authorization code; without PKCE, a leaked code (e.g. via logs or an intercepting redirect handler) could be replayed by another client.
-
-**Implementation** (`XboxAccountClient`, `XboxAuthService`, `XboxAuthCaptureStrategy`)
-
-- `CreateOAuthSession()` generates a random `state` and a PKCE `code_verifier`, and appends `code_challenge` + `code_challenge_method=S256` and `state` to the authorize URL.
-- The captured redirect is rejected unless its `state` matches the one we generated (`XboxAuthService.IsMatchingState`), both in the embedded WebView and in the paste fallback.
-- Token exchange sends the matching `code_verifier` (`CompleteLoginAsync(code, codeVerifier)`), so an intercepted code is useless without the verifier that never left the app.
-- The `code_verifier` is held only in memory for the duration of one login and never persisted or logged.
-
----
-
-
-
-## Is this “secure practice” overall?
-
-**For a Windows game launcher: yes, this is a reasonable and common baseline**, aligned with how many apps implement “Sign in with …” using WebView2 or system browser:
-
-- Short-lived, isolated browser profile  
-- Allowlisted navigation  
-- OAuth code only, exchanged over HTTPS in native code  
-- Windows DPAPI for app-held secrets  
-- No script bridge to .NET
-
-It is **not** a substitute for a full security audit or formal threat model sign-off.
-
-### What we do well
-
-- Treats WebView2 as a **disposable OAuth shell**, not a general browser.
-- Avoids the highest-risk embedded-browser patterns (host objects, JS scraping, shared profile).
-- Keeps long-lived secrets in DPAPI stores documented in [storage-and-settings.md](storage-and-settings.md).
-
-
-
-### Closed gaps (previously flagged, now mitigated)
-
-
-| Item                                     | Fix                                                                                                                                                            |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **No** `state` **/ PKCE (Xbox)**         | `CreateOAuthSession()` now emits PKCE (`S256`) + random `state`; the redirect is rejected on `state` mismatch and the code is exchanged with `code_verifier`.  |
-| **Broad allowlist entry** `microsoft.com`| Removed; Xbox allowlist scoped to the four Live/Entra login hosts (see [allowlist](#2-domain-allowlist)).                                                       |
-| **Fallback: paste URL (Xbox)**           | Pasted URL is now validated to be a `login.live.com` redirect **and** carry the matching `state` before the `code` is accepted (`IsExpectedRedirect`).          |
-
-
-### Remaining gaps and accepted risks
-
-
-| Gap                                      | Severity | Notes                                                                                                                                            |
-| ---------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Epic tokens in legendary** `user.json` | Medium   | Outside our DPAPI layer; managed by the legendary CLI. Residual risk inherited from the tool — same as any legendary user.                       |
-| **Response body capture (Epic)**         | Low      | Mitigated by path filter `/id/api/redirect` and the host allowlist; still depends on TLS. No PKCE hook exposed by the legendary web flow.        |
-| **No certificate pinning** on token HTTP | Low      | Standard for desktop; relies on the OS TLS stack and system trust store.                                                                         |
-| **Client id visible in binary**          | Accepted | Expected for public clients; do **not** add secrets to “compensate.”                                                                            |
-| **WebView2 runtime trust**               | Accepted | We depend on Microsoft’s Evergreen runtime updates.                                                                                             |
-
-
-
-
-### Steam
-
-Steam has no OAuth callback for API keys. The embedded browser navigates to `steamcommunity.com/dev/apikey` after login; the app extracts the **Steam ID** (`g_steamID` in page HTML) and **API key** (32-char hex on the key page) from **HTTP response bodies** only—no `ExecuteScriptAsync`. The browser stays open until both values are captured, then `SteamWebApiService` validates them outside the WebView. If WebView2 is unavailable, the user can still open the page in the system browser and paste the key manually.
-
----
-
-
-
-## Operational notes for developers
-
-1. **Do not** add `ExecuteScriptAsync`, `AddHostObjectToScript`, or DOM scraping to auth strategies without a security review.
-2. **Do not** widen `AllowedHosts` without checking provider redirect documentation.
-3. **Do not** persist `%LocalAppData%\OpenGameHUB\AuthProfile\` across sessions unless there is a strong reason; deletion limits cookie lifetime.
-4. **Do not** log authorization codes, refresh tokens, or API keys.
-5. New platform OAuth should implement `IAuthCaptureStrategy` with **navigation- or redirect-response-only** capture, then exchange the code in existing HTTP/CLI clients.
-6. Package layout: only `Microsoft.Web.WebView2.Core.dll` is deployed; WinForms/WPF WebView2 assemblies are excluded from build output to avoid accidental assembly probing (see `OpenGameHUB.csproj`).
-
----
-
-
-
-## Related docs
-
-- [storage-and-settings.md](storage-and-settings.md) — DPAPI paths for `secrets.dat` and Xbox tokens  
-- [epic-and-legendary.md](epic-and-legendary.md) — Epic CLI auth and cloud library  
-- [xbox.md](xbox.md) — Xbox account and catalog APIs  
-- [ui-and-viewmodels.md](ui-and-viewmodels.md) — Settings and onboarding windows
-
+## Related documents
+
+- [storage-and-settings.md](storage-and-settings.md) — DPAPI paths and settings layout
+- [epic-and-legendary.md](epic-and-legendary.md) — native Go Epic OAuth2 + DPAPI storage
+- [xbox.md](xbox.md) — Xbox PKCE → XBL → XSTS flow
+- [developer-mode.md](developer-mode.md) — `OPENGAMEHUB_AUTH_HOST_PATH` and sanitized logs

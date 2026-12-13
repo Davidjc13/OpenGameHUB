@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	pcGamePassSiglID   = "fdd9e2a7-0fee-49f6-ad69-4354098401ff"
-	productBatchSize   = 25
-	xboxOAuthClientID  = "38cd2fa8-66fd-4760-afb2-405eb65d5b0c"
-	xboxOAuthRedirect  = "https://login.live.com/oauth20_desktop.srf"
-	xboxOAuthScope     = "Xboxlive.signin Xboxlive.offline_access"
+	pcGamePassSiglID  = "fdd9e2a7-0fee-49f6-ad69-4354098401ff"
+	productBatchSize  = 25
+	xboxOAuthClientID = "38cd2fa8-66fd-4760-afb2-405eb65d5b0c"
+	xboxOAuthRedirect = "https://login.live.com/oauth20_desktop.srf"
+	xboxOAuthScope    = "Xboxlive.signin Xboxlive.offline_access"
 )
 
 type CatalogEntry struct {

@@ -104,10 +104,10 @@ func distinctAlternatePlatforms(game domain.UnifiedGame) []domain.Platform {
 	return others
 }
 
-// alsoOnBadgeLabel formats deduplicated secondary platforms matching Avalonia AlsoOnLabel.
+// AlsoOnBadgeLabel formats deduplicated secondary platforms for multi-store listings.
 // When compact is true (grid cards), 1 alternate renders as "+Game Pass" and 2+ render as "+N".
 // When compact is false (list cards / detail drawer), all distinct labels render as "+Epic, Game Pass".
-func alsoOnBadgeLabel(game domain.UnifiedGame, compact bool) string {
+func AlsoOnBadgeLabel(game domain.UnifiedGame, compact bool) string {
 	others := distinctAlternatePlatforms(game)
 	if len(others) == 0 {
 		return ""
@@ -123,6 +123,10 @@ func alsoOnBadgeLabel(game domain.UnifiedGame, compact bool) string {
 		names[i] = p.Label()
 	}
 	return "+" + strings.Join(names, ", ")
+}
+
+func alsoOnBadgeLabel(game domain.UnifiedGame, compact bool) string {
+	return AlsoOnBadgeLabel(game, compact)
 }
 
 // layoutGameGridCard implements Controls/GameGridCard.axaml 1:1:

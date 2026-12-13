@@ -2,10 +2,8 @@ package ui
 
 import (
 	"context"
-	"fmt"
 	"image"
 	"image/color"
-	"os"
 	"strings"
 	"time"
 
@@ -19,21 +17,15 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
-	"github.com/Davidjc13/OpenGameHUB/internal/auth"
+	"github.com/Davidjc13/OpenGameHUB/internal/application"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
-	"github.com/Davidjc13/OpenGameHUB/internal/providers/epic"
-	"github.com/Davidjc13/OpenGameHUB/internal/providers/steam"
-	"github.com/Davidjc13/OpenGameHUB/internal/providers/xbox"
-	"github.com/Davidjc13/OpenGameHUB/internal/storage"
-	"github.com/Davidjc13/OpenGameHUB/internal/updates"
-	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
 func (a *App) openSettingsModalLocked() {
 	cur := domain.DefaultAppSettings()
-	if a.svc.Settings != nil {
-		cur = a.svc.Settings.Current()
+	if a.services != nil && a.services.Settings != nil {
+		cur = a.services.Settings.Current()
 	}
 	a.settingsDraft = cur
 	a.settingsStatus = ""
@@ -83,11 +75,14 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 		return
 	}
 	if a.btnDisconnectSteam.Clicked(gtx) {
+		if a.services != nil && a.services.Auth != nil {
+			_ = a.services.Auth.DisconnectSteam()
+		}
 		a.settingsDraft.SteamApiKey = ""
 		a.settingsDraft.SteamId = ""
 		a.steamKeyEd.SetText("")
 		a.steamIDEd.SetText("")
-		a.settingsStatus = "Steam Web API cleared (Save to apply)"
+		a.settingsStatus = "Steam Web API cleared"
 	}
 
 	if a.btnConnectXbox.Clicked(gtx) {
@@ -95,8 +90,13 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 		go a.runInteractiveOAuthAsync(w, "xbox")
 	}
 	if a.btnDisconnectXbox.Clicked(gtx) {
-		if a.svc.XboxCloud != nil && a.svc.XboxCloud.Tokens != nil {
-			a.svc.XboxCloud.Tokens.Clear()
+		if a.services != nil && a.services.Auth != nil {
+			go func() {
+				_ = a.services.Auth.DisconnectXbox(context.Background())
+				if w != nil {
+					w.Invalidate()
+				}
+			}()
 		}
 		a.settingsDraft.XboxGamertag = ""
 		a.settingsStatus = "Xbox account disconnected"
@@ -107,8 +107,13 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 		go a.runInteractiveOAuthAsync(w, "epic")
 	}
 	if a.btnDisconnectEpic.Clicked(gtx) {
-		if a.svc.EpicCloud != nil {
-			go a.svc.EpicCloud.Logout(context.Background())
+		if a.services != nil && a.services.Auth != nil {
+			go func() {
+				_ = a.services.Auth.DisconnectEpic(context.Background())
+				if w != nil {
+					w.Invalidate()
+				}
+			}()
 		}
 		a.settingsDraft.EpicAccountId = ""
 		a.settingsDraft.EpicDisplayName = ""
@@ -122,43 +127,45 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 
 	if a.btnCheckUpdates.Clicked(gtx) {
 		a.settingsStatus = "Checking GitHub releases..."
+		curVer := a.appVersion
 		go func() {
+			if a.services == nil || a.services.Updates == nil {
+				return
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			rel, err := updates.GetLatestRelease(ctx, nil)
+			rel, err := a.services.Updates.CheckForUpdate(ctx, curVer)
 			cancel()
 			a.mu.Lock()
 			if err != nil {
 				a.settingsStatus = "Update check error: " + err.Error()
 			} else if rel == nil {
-				a.settingsStatus = "No releases found"
-			} else if a.appVersion != "" && updates.CompareVersions(rel.TagName, a.appVersion) <= 0 {
-				a.settingsStatus = "Up to date (" + a.appVersion + ")"
+				if curVer != "" {
+					a.settingsStatus = "Up to date (" + curVer + ")"
+				} else {
+					a.settingsStatus = "Up to date"
+				}
 			} else {
 				a.pendingUpdate = rel
 				a.updateBannerOpen = true
 				a.settingsStatus = "New version available: " + rel.TagName
 			}
 			a.mu.Unlock()
-			w.Invalidate()
+			if w != nil {
+				w.Invalidate()
+			}
 		}()
 	}
 
 	if a.btnExportPrefs.Clicked(gtx) {
-		draft := a.settingsDraft
 		go func() {
-			p, ok := winapi.SaveFileDialog(
-				i18n.T("ExportPreferences"),
-				"OpenGameHUB-preferences.json",
-				"json",
-				"JSON Files (*.json)", "*.json",
-			)
-			if !ok || p == "" {
+			if a.services == nil || a.services.Dialogs == nil || a.services.Settings == nil {
 				return
 			}
-			prefs, err := storage.ExportPreferences(draft, a.svc.DB)
-			if err == nil {
-				err = storage.WritePreferencesFile(p, prefs)
+			p, err := a.services.Dialogs.SaveJSON("OpenGameHUB-preferences.json")
+			if err != nil || p == "" {
+				return
 			}
+			err = a.services.Settings.ExportPreferences(p)
 			a.mu.Lock()
 			if err != nil {
 				a.settingsStatus = "Export failed: " + err.Error()
@@ -166,71 +173,72 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 				a.settingsStatus = "Exported preferences to " + p
 			}
 			a.mu.Unlock()
-			w.Invalidate()
+			if w != nil {
+				w.Invalidate()
+			}
 		}()
 	}
 
 	if a.btnImportPrefs.Clicked(gtx) {
 		go func() {
-			p, ok := winapi.OpenFileDialog(
-				i18n.T("ImportPreferences"),
-				"JSON Files (*.json)", "*.json",
-			)
-			if !ok || p == "" {
+			if a.services == nil || a.services.Dialogs == nil || a.services.Settings == nil {
 				return
 			}
-			prefs, err := storage.ReadPreferencesFile(p)
+			p, err := a.services.Dialogs.OpenJSON()
+			if err != nil || p == "" {
+				return
+			}
+			imported, err := a.services.Settings.ImportPreferences(p)
 			a.mu.Lock()
 			if err != nil {
 				a.settingsStatus = "Import failed: " + err.Error()
 			} else {
-				a.settingsDraft.Language = prefs.Language
-				a.settingsDraft.ThemeMode = prefs.ThemeMode
-				a.settingsDraft.UiFontScale = prefs.UiFontScale
-				a.settingsDraft.CoverQualityMode = prefs.CoverQualityMode
-				a.settingsDraft.PageSlideEnabled = prefs.PageSlideEnabled
-				a.settingsDraft.LibraryViewMode = prefs.LibraryViewMode
-				if prefs.GridCardSize > 0 {
-					a.settingsDraft.GridCardSize = ClampCardSize(prefs.GridCardSize)
-				}
-				for _, favID := range prefs.FavoriteGameIDs {
-					_ = a.svc.DB.SetFavorite(favID, true)
-				}
-				for _, col := range prefs.Collections {
-					created, err := a.svc.DB.CreateCollection(col.Name)
-					if err == nil {
-						for _, gid := range col.GameIDs {
-							_ = a.svc.DB.AddGameToCollection(created.Id, gid)
-						}
-					}
+				a.settingsDraft.Language = imported.Language
+				a.settingsDraft.ThemeMode = imported.ThemeMode
+				a.settingsDraft.UiFontScale = imported.UiFontScale
+				a.settingsDraft.CoverQualityMode = imported.CoverQualityMode
+				a.settingsDraft.PageSlideEnabled = imported.PageSlideEnabled
+				a.settingsDraft.LibraryViewMode = imported.LibraryViewMode
+				if imported.GridCardSize > 0 {
+					a.settingsDraft.GridCardSize = ClampCardSize(imported.GridCardSize)
 				}
 				a.reloadCollectionsLocked()
 				a.settingsStatus = "Imported preferences (click Save to apply display settings)"
 			}
 			a.mu.Unlock()
-			w.Invalidate()
+			if w != nil {
+				w.Invalidate()
+			}
 		}()
 	}
 
 	if a.btnOpenLogs.Clicked(gtx) {
-		_ = os.MkdirAll(storage.LogsDir(), 0o755)
-		_ = winapi.OpenFolderInExplorer(storage.LogsDir())
+		if a.services != nil && a.services.Launcher != nil {
+			_ = a.services.Launcher.OpenLogsFolder()
+		}
 	}
 
 	if a.showDevUI && a.btnDevResetConn.Clicked(gtx) {
-		a.settingsDraft.DismissSteamApiKeyPrompt = false
-		a.settingsDraft.DismissEaLibraryPrompt = false
-		a.settingsDraft.DismissLegendaryPrompt = false
-		a.settingsStatus = "Onboarding flags reset (click Save)"
+		if a.services != nil && a.services.Settings != nil {
+			if updated, err := a.services.Settings.ResetOnboardingPrompts(); err == nil {
+				a.settingsDraft.DismissSteamApiKeyPrompt = updated.DismissSteamApiKeyPrompt
+				a.settingsDraft.DismissEaLibraryPrompt = updated.DismissEaLibraryPrompt
+				a.settingsDraft.DismissLegendaryPrompt = updated.DismissLegendaryPrompt
+			}
+		} else {
+			a.settingsDraft.DismissSteamApiKeyPrompt = false
+			a.settingsDraft.DismissEaLibraryPrompt = false
+			a.settingsDraft.DismissLegendaryPrompt = false
+		}
+		a.settingsStatus = "Onboarding flags reset"
 	}
 
 	if a.showDevUI && a.btnDevClearDB.Clicked(gtx) {
-		for _, g := range a.rawGames {
-			_, _ = a.svc.DB.DeleteGame(g.Id)
+		if a.services != nil && a.services.Library != nil {
+			_ = a.services.Library.ClearDatabase()
 		}
 		a.rawGames = nil
-		clear(a.imageOps)
-		clear(a.failedImg)
+		a.clearCoverCacheLocked()
 		a.rebuildGroupedAndFilterLocked()
 		a.settingsStatus = "Local library database cleared"
 	}
@@ -241,22 +249,23 @@ func (a *App) handleSettingsEventsLocked(gtx layout.Context, w *app.Window) {
 		a.settingsDraft.SteamGridDbApiKey = strings.TrimSpace(a.sgdbKeyEd.Text())
 		a.settingsDraft.DiscordApplicationId = strings.TrimSpace(a.discordAppIDEd.Text())
 
-		if a.svc.Settings != nil {
-			_ = a.svc.Settings.Save(a.settingsDraft)
+		if a.services != nil && a.services.Settings != nil {
+			_ = a.services.Settings.Save(a.settingsDraft)
 		}
 		// Apply live theme, language, font scale, cover quality
 		i18n.SetLanguage(a.settingsDraft.Language)
-		a.pal = ResolvePalette(a.settingsDraft.ThemeMode)
+		a.pal = a.resolvePalette(a.settingsDraft.ThemeMode)
 		applyThemePalette(a.theme, a.pal)
 		a.fontScale = a.settingsDraft.UiFontScale
 		if a.coverQuality != a.settingsDraft.CoverQualityMode {
 			a.coverQuality = a.settingsDraft.CoverQualityMode
-			clear(a.imageOps)
-			clear(a.failedImg)
+			a.clearCoverCacheLocked()
 		}
 		a.activeModal = modalNone
 		a.statusMsg = "Settings saved"
-		w.Invalidate()
+		if w != nil {
+			w.Invalidate()
+		}
 	}
 }
 
@@ -265,11 +274,15 @@ func (a *App) layoutSettingsModal(gtx layout.Context) layout.Dimensions {
 	draft := a.settingsDraft
 	status := a.settingsStatus
 	devUI := a.showDevUI
-	xboxAuth := a.svc.XboxCloud != nil && a.svc.XboxCloud.IsAuthenticated()
-	epicAuth := a.svc.EpicCloud != nil && a.svc.EpicCloud.IsAuthenticated()
+	var statuses application.AccountStatuses
+	if a.services != nil && a.services.Auth != nil {
+		statuses = a.services.Auth.AccountStatuses()
+	}
+	xboxAuth := statuses.Xbox.Connected
+	epicAuth := statuses.Epic.Connected
 	epicName := draft.EpicDisplayName
-	if epicAuth && epicName == "" {
-		_, epicName = a.svc.EpicCloud.StoredUser()
+	if epicName == "" {
+		epicName = statuses.Epic.DisplayName
 	}
 	a.mu.Unlock()
 
@@ -635,98 +648,52 @@ func (a *App) layoutModalFrame(gtx layout.Context, maxW, maxH unit.Dp, title str
 }
 
 func (a *App) runInteractiveOAuthAsync(w *app.Window, provider string) {
+	if a.services == nil || a.services.Auth == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	var status string
+	var (
+		outcome application.AuthOutcome
+		err     error
+	)
 	switch provider {
 	case "xbox":
-		sess, err := xbox.CreateOAuthSession()
-		if err != nil {
-			status = "Xbox OAuth init error: " + err.Error()
-			break
-		}
-		res, err := auth.RunIsolatedAuth(ctx, "xbox", sess.AuthorizeURL, sess.State, "Sign in — Xbox")
-		if err != nil {
-			_ = winapi.ShellExecuteOpen(sess.AuthorizeURL)
-			status = "Opened Xbox login in system browser (" + err.Error() + ")"
-			break
-		}
-		if res.Cancelled {
-			status = "Xbox sign-in cancelled"
-			break
-		}
-		gtg, err := a.svc.XboxCloud.CompleteLogin(ctx, res.Code, sess.CodeVerifier)
-		if err != nil {
-			status = "Xbox token exchange failed: " + err.Error()
-			break
-		}
-		a.mu.Lock()
-		a.settingsDraft.XboxGamertag = gtg
-		if a.svc.Settings != nil {
-			_ = a.svc.Settings.Save(a.settingsDraft)
-		}
-		a.mu.Unlock()
-		status = "Xbox connected (" + gtg + ")"
-
+		outcome, err = a.services.Auth.ConnectXbox(ctx)
 	case "epic":
-		epicURL := epic.AuthorizeURL()
-		res, err := auth.RunIsolatedAuth(ctx, "epic", epicURL, "", "Sign in — Epic Games")
-		if err != nil {
-			_ = winapi.ShellExecuteOpen(epicURL)
-			status = "Opened Epic login in system browser (" + err.Error() + ")"
-			break
-		}
-		if res.Cancelled {
-			status = "Epic sign-in cancelled"
-			break
-		}
-		accID, disp, err := a.svc.EpicCloud.CompleteLogin(ctx, res.Code)
-		if err != nil {
-			status = "Epic auth failed: " + err.Error()
-			break
-		}
-		a.mu.Lock()
-		a.settingsDraft.EpicAccountId = accID
-		a.settingsDraft.EpicDisplayName = disp
-		if a.svc.Settings != nil {
-			_ = a.svc.Settings.Save(a.settingsDraft)
-		}
-		a.mu.Unlock()
-		status = "Epic connected (" + disp + ")"
-
+		outcome, err = a.services.Auth.ConnectEpic(ctx)
 	case "steam":
-		steamURL := "https://steamcommunity.com/dev/apikey"
-		res, err := auth.RunIsolatedAuth(ctx, "steam", steamURL, "", "Sign in — Steam")
-		if err != nil {
-			_ = winapi.ShellExecuteOpen(steamURL)
-			status = "Opened Steam API key page in browser"
-			break
-		}
-		if res.Cancelled {
-			status = "Steam sign-in cancelled"
-			break
-		}
-		a.mu.Lock()
-		a.settingsDraft.SteamId = res.SteamID
-		a.settingsDraft.SteamApiKey = res.SteamApiKey
-		a.steamIDEd.SetText(res.SteamID)
-		a.steamKeyEd.SetText(res.SteamApiKey)
-		if a.svc.Settings != nil {
-			_ = a.svc.Settings.Save(a.settingsDraft)
-		}
-		a.mu.Unlock()
-		status = "Steam Web API connected (" + res.SteamID + ")"
-
+		outcome, err = a.services.Auth.ConnectSteamBrowser(ctx)
 	default:
-		_ = winapi.ShellExecuteOpen("https://account.battle.net/games")
-		status = fmt.Sprintf("Opened %s sign-in flow", provider)
+		outcome, err = a.services.Auth.ConnectBattleNet(ctx)
+	}
+
+	status := outcome.Message
+	if status == "" && err != nil {
+		status = err.Error()
 	}
 
 	a.mu.Lock()
+	if err == nil && outcome.Connected {
+		switch outcome.Platform {
+		case domain.PlatformGamePass:
+			a.settingsDraft.XboxGamertag = outcome.DisplayName
+		case domain.PlatformEpic:
+			a.settingsDraft.EpicAccountId = outcome.AccountID
+			a.settingsDraft.EpicDisplayName = outcome.DisplayName
+		case domain.PlatformSteam:
+			a.settingsDraft.SteamId = outcome.AccountID
+			a.settingsDraft.SteamApiKey = outcome.SteamApiKey
+			a.steamIDEd.SetText(outcome.AccountID)
+			a.steamKeyEd.SetText(outcome.SteamApiKey)
+		}
+	}
 	a.settingsStatus = status
 	a.mu.Unlock()
-	w.Invalidate()
+	if w != nil {
+		w.Invalidate()
+	}
 }
 
 func themeModeLabel(m domain.ThemeMode) string {
@@ -765,6 +732,3 @@ func fontScaleLabel(s domain.UiFontScale) string {
 		return i18n.T("UiFontScaleNormal")
 	}
 }
-
-// Reference steam package for SteamSetup wizard in dialogs_view.go
-var _ = steam.FindSteamDir

@@ -21,9 +21,9 @@ import (
 const driveFixed = 3
 
 var (
-	modKernel32Xbox     = syscall.NewLazyDLL("kernel32.dll")
-	procGetLogicalDrv   = modKernel32Xbox.NewProc("GetLogicalDrives")
-	procGetDriveTypeW   = modKernel32Xbox.NewProc("GetDriveTypeW")
+	modKernel32Xbox   = syscall.NewLazyDLL("kernel32.dll")
+	procGetLogicalDrv = modKernel32Xbox.NewProc("GetLogicalDrives")
+	procGetDriveTypeW = modKernel32Xbox.NewProc("GetDriveTypeW")
 )
 
 // ParseGamingRoot parses a Windows Xbox .GamingRoot binary file:

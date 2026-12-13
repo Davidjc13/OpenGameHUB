@@ -53,8 +53,13 @@ func NewEpicTokenStore(dir string) *EpicTokenStore {
 	return &EpicTokenStore{dir: dir}
 }
 
-func (s *EpicTokenStore) tokenPath() string {
+// TokenPath returns the on-disk path of the DPAPI-encrypted Epic tokens file.
+func (s *EpicTokenStore) TokenPath() string {
 	return filepath.Join(s.dir, "tokens.dat")
+}
+
+func (s *EpicTokenStore) tokenPath() string {
+	return s.TokenPath()
 }
 
 func (s *EpicTokenStore) HasTokens() bool {

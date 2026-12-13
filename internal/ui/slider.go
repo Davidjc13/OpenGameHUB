@@ -5,20 +5,18 @@ import (
 	"image/color"
 	"math"
 
-	"gioui.org/gesture"
+	"gioui.org/io/event"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
-	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
-	"gioui.org/widget"
 )
 
-// AvaloniaSlider wraps Gio's official widget.Float (gesture.Drag + GrabCmd) with
-// Avalonia Dark/Light styling, a generous 32dp hitbox, preset ticks, 4px snapping,
-// and separate live-change vs. release-commit callbacks so settings.json is only
-// written once when the user finishes dragging.
+// AvaloniaSlider is a single-tag Gio slider with Avalonia Dark/Light styling,
+// a 32dp tall hitbox, preset tick marks, step snapping, immediate pointer grab
+// on press, and separate live-change vs. release-commit callbacks so settings
+// are only persisted once when the user finishes dragging.
 type AvaloniaSlider struct {
 	Min     float64
 	Max     float64
@@ -26,11 +24,12 @@ type AvaloniaSlider struct {
 	Value   float64
 	Presets []float64
 
-	fl          widget.Float
-	hover       gesture.Hover
-	hovered     bool
-	wasDragging bool
-	dirtyDrag   bool
+	tag       uint8
+	dragging  bool
+	hovered   bool
+	dirtyDrag bool
+	pointerID pointer.ID
+	liveFrac  float32
 }
 
 func NewAvaloniaSlider(minVal, maxVal, step, initial float64, presets []float64) AvaloniaSlider {
@@ -46,11 +45,11 @@ func NewAvaloniaSlider(minVal, maxVal, step, initial float64, presets []float64)
 
 func (s *AvaloniaSlider) SetValue(v float64) {
 	s.Value = s.clampAndSnap(v)
-	s.fl.Value = s.fraction()
+	s.liveFrac = s.fraction()
 }
 
 func (s *AvaloniaSlider) Dragging() bool {
-	return s.fl.Dragging()
+	return s.dragging
 }
 
 func (s *AvaloniaSlider) Hovered() bool {
@@ -87,6 +86,10 @@ func (s *AvaloniaSlider) fraction() float32 {
 	return float32(f)
 }
 
+func (s *AvaloniaSlider) ValueFromFraction(f float32) float64 {
+	return s.valueFromFraction(f)
+}
+
 func (s *AvaloniaSlider) valueFromFraction(f float32) float64 {
 	if f < 0 {
 		f = 0
@@ -97,8 +100,46 @@ func (s *AvaloniaSlider) valueFromFraction(f float32) float64 {
 	return s.clampAndSnap(s.Min + float64(f)*(s.Max-s.Min))
 }
 
-// Layout processes pointer input via Gio's widget.Float (including GrabCmd) and paints the
-// Avalonia-styled slider.
+func fractionForX(x float32, trackPad, trackW int) float32 {
+	if trackW <= 0 {
+		return 0
+	}
+	f := (x - float32(trackPad)) / float32(trackW)
+	if f < 0 {
+		return 0
+	}
+	if f > 1 {
+		return 1
+	}
+	return f
+}
+
+func (s *AvaloniaSlider) applyPointerX(x float32, trackPad, trackW int, onChange func(val float64)) {
+	f := fractionForX(x, trackPad, trackW)
+	s.liveFrac = f
+	next := s.valueFromFraction(f)
+	if next != s.Value {
+		s.Value = next
+		s.dirtyDrag = true
+		if onChange != nil {
+			onChange(next)
+		}
+	}
+}
+
+func (s *AvaloniaSlider) finishDrag(onCommit func(val float64)) {
+	s.dragging = false
+	s.liveFrac = s.fraction()
+	if s.dirtyDrag {
+		s.dirtyDrag = false
+		if onCommit != nil {
+			onCommit(s.Value)
+		}
+	}
+}
+
+// Layout processes pointer input on a single [0..w, 0..h] hit area and paints
+// the Avalonia-styled slider.
 //   - onChange is called whenever the snapped value changes while clicking or dragging.
 //   - onCommit is called once when a press/drag gesture finishes after changing the value.
 func (s *AvaloniaSlider) Layout(
@@ -119,48 +160,57 @@ func (s *AvaloniaSlider) Layout(
 	}
 	trackW := w - 2*trackPad
 
-	// Hover detection over full 32dp hitbox
-	hovered := s.hover.Update(gtx.Source)
-	s.hovered = hovered
-	hoverArea := clip.Rect{Max: image.Pt(w, h)}.Push(gtx.Ops)
-	s.hover.Add(gtx.Ops)
-	pointer.CursorPointer.Add(gtx.Ops)
-	hoverArea.Pop()
-
-	// Official Gio widget.Float shifted to exact track origin [0..trackW] with 12dp pointer margin
-	prevFrac := s.fl.Value
-	trackOff := op.Offset(image.Pt(trackPad, 0)).Push(gtx.Ops)
-	trackGtx := gtx
-	trackGtx.Constraints = layout.Exact(image.Pt(trackW, h))
-	s.fl.Layout(trackGtx, layout.Horizontal, unit.Dp(12))
-	trackOff.Pop()
-
-	dragging := s.fl.Dragging()
-	if s.fl.Value != prevFrac {
-		next := s.valueFromFraction(s.fl.Value)
-		if next != s.Value {
-			s.Value = next
-			s.dirtyDrag = true
-			if onChange != nil {
-				onChange(next)
+	// Process all pointer events on a single unshifted hitbox (no nested offset or occluded hover tag).
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &s.tag,
+			Kinds:  pointer.Enter | pointer.Leave | pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel,
+		})
+		if !ok {
+			break
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok {
+			continue
+		}
+		switch pe.Kind {
+		case pointer.Enter:
+			s.hovered = true
+		case pointer.Leave:
+			s.hovered = false
+		case pointer.Press:
+			if !pe.Buttons.Contain(pointer.ButtonPrimary) && pe.Source != pointer.Touch {
+				continue
 			}
+			s.dragging = true
+			s.pointerID = pe.PointerID
+			s.dirtyDrag = false
+			gtx.Execute(pointer.GrabCmd{Tag: &s.tag, ID: pe.PointerID})
+			s.applyPointerX(pe.Position.X, trackPad, trackW, onChange)
+		case pointer.Drag:
+			if !s.dragging || pe.PointerID != s.pointerID {
+				continue
+			}
+			s.applyPointerX(pe.Position.X, trackPad, trackW, onChange)
+		case pointer.Release:
+			if !s.dragging || pe.PointerID != s.pointerID {
+				continue
+			}
+			s.applyPointerX(pe.Position.X, trackPad, trackW, onChange)
+			s.finishDrag(onCommit)
+		case pointer.Cancel:
+			if s.dragging && pe.PointerID == s.pointerID {
+				s.finishDrag(onCommit)
+			}
+			s.hovered = false
 		}
 	}
-	if s.wasDragging && !dragging && s.dirtyDrag {
-		s.dirtyDrag = false
-		s.fl.Value = s.fraction()
-		if onCommit != nil {
-			onCommit(s.Value)
-		}
-	} else if !dragging && s.dirtyDrag {
-		// Single click-to-seek that pressed and released in the same frame
-		s.dirtyDrag = false
-		s.fl.Value = s.fraction()
-		if onCommit != nil {
-			onCommit(s.Value)
-		}
-	}
-	s.wasDragging = dragging
+
+	// Register single full-box hit area at local origin [0..w, 0..h].
+	hitArea := clip.Rect{Max: image.Pt(w, h)}.Push(gtx.Ops)
+	event.Op(gtx.Ops, &s.tag)
+	pointer.CursorPointer.Add(gtx.Ops)
+	hitArea.Pop()
 
 	// Visual rendering
 	cy := h / 2
@@ -177,10 +227,10 @@ func (s *AvaloniaSlider) Layout(
 		Rect: bgRect, NW: trackR, NE: trackR, SW: trackR, SE: trackR,
 	}.Op(gtx.Ops))
 
-	// Active accent fill (use smooth live fraction while dragging, snapped when idle)
+	// Active accent fill (smooth live fraction while dragging, snapped when idle)
 	displayFrac := s.fraction()
-	if dragging {
-		displayFrac = s.fl.Value
+	if s.dragging {
+		displayFrac = s.liveFrac
 		if displayFrac < 0 {
 			displayFrac = 0
 		} else if displayFrac > 1 {
@@ -223,7 +273,7 @@ func (s *AvaloniaSlider) Layout(
 
 	// Thumb radius + soft hover/drag halo
 	thumbR := gtx.Dp(9)
-	if hovered || dragging {
+	if s.hovered || s.dragging {
 		thumbR = gtx.Dp(10)
 		haloR := thumbR + gtx.Dp(4)
 		haloCol := pal.Accent
@@ -236,7 +286,7 @@ func (s *AvaloniaSlider) Layout(
 
 	// Circular thumb with crisp white center ring
 	thumbCol := pal.Accent
-	if hovered || dragging {
+	if s.hovered || s.dragging {
 		thumbCol = pal.AccentHover
 	}
 	thumbRect := image.Rect(thumbX-thumbR, cy-thumbR, thumbX+thumbR, cy+thumbR)

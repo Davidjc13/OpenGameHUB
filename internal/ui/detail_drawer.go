@@ -1,12 +1,10 @@
 package ui
 
 import (
-	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"strings"
-	"time"
 
 	"gioui.org/app"
 	"gioui.org/font"
@@ -19,7 +17,6 @@ import (
 
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
 	"github.com/Davidjc13/OpenGameHUB/internal/i18n"
-	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
 
 // layoutFloatingDetailDrawer renders Avalonia's right-aligned floating DetailDrawer overlay
@@ -278,67 +275,4 @@ func (a *App) layoutDetailBody(gtx layout.Context, w *app.Window, game domain.Un
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
-}
-
-func (a *App) pickAndSetCustomCover(w *app.Window, game domain.UnifiedGame) {
-	go func() {
-		filePath, ok := winapi.OpenFileDialog(
-			i18n.T("ChangeCoverDialogTitle"),
-			"Image Files (*.jpg;*.jpeg;*.png;*.webp)", "*.jpg;*.jpeg;*.png;*.webp",
-			"All Files (*.*)", "*.*",
-		)
-		if !ok || filePath == "" {
-			return
-		}
-		gCopy := game
-		err := a.svc.SetCustomCover(&gCopy, filePath)
-		a.mu.Lock()
-		if err != nil {
-			a.statusMsg = i18n.T("CoverUpdateFailedDetail", err.Error())
-		} else {
-			delete(a.imageOps, gCopy.Id)
-			delete(a.failedImg, gCopy.Id)
-			for i := range a.rawGames {
-				if a.rawGames[i].Id == gCopy.Id {
-					a.rawGames[i].CoverPath = gCopy.CoverPath
-					a.rawGames[i].HasCustomCover = true
-				}
-			}
-			a.rebuildGroupedAndFilterLocked()
-			a.statusMsg = i18n.T("CoverUpdated", gCopy.Title)
-		}
-		a.mu.Unlock()
-		w.Invalidate()
-	}()
-}
-
-func (a *App) resetCustomCoverAsync(w *app.Window, game domain.UnifiedGame) {
-	go func() {
-		gCopy := game
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		newPath, err := a.svc.ResetCustomCover(ctx, &gCopy)
-		cancel()
-
-		a.mu.Lock()
-		if err != nil {
-			a.statusMsg = i18n.T("CoverUpdateFailedDetail", err.Error())
-		} else {
-			delete(a.imageOps, gCopy.Id)
-			delete(a.failedImg, gCopy.Id)
-			for i := range a.rawGames {
-				if a.rawGames[i].Id == gCopy.Id {
-					a.rawGames[i].CoverPath = newPath
-					a.rawGames[i].HasCustomCover = false
-				}
-			}
-			a.rebuildGroupedAndFilterLocked()
-			if newPath == "" {
-				a.statusMsg = i18n.T("CoverResetNoReplacement", gCopy.Title)
-			} else {
-				a.statusMsg = i18n.T("CoverReset", gCopy.Title)
-			}
-		}
-		a.mu.Unlock()
-		w.Invalidate()
-	}()
 }

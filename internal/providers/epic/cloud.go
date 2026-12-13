@@ -260,11 +260,11 @@ type epicKeyImageDTO struct {
 }
 
 type epicCatalogItemDTO struct {
-	ID           string            `json:"id"`
-	Namespace    string            `json:"namespace"`
-	Title        string            `json:"title"`
-	KeyImages    []epicKeyImageDTO `json:"keyImages"`
-	Categories   []struct {
+	ID         string            `json:"id"`
+	Namespace  string            `json:"namespace"`
+	Title      string            `json:"title"`
+	KeyImages  []epicKeyImageDTO `json:"keyImages"`
+	Categories []struct {
 		Path string `json:"path"`
 	} `json:"categories"`
 	MainGameItem any `json:"mainGameItem"`

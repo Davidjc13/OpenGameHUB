@@ -11,8 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Davidjc13/OpenGameHUB/internal/application"
+	"github.com/Davidjc13/OpenGameHUB/internal/covers"
 	"github.com/Davidjc13/OpenGameHUB/internal/domain"
-	"github.com/Davidjc13/OpenGameHUB/internal/library"
+	"github.com/Davidjc13/OpenGameHUB/internal/logging"
+	"github.com/Davidjc13/OpenGameHUB/internal/providers"
 	"github.com/Davidjc13/OpenGameHUB/internal/storage"
 	"github.com/Davidjc13/OpenGameHUB/internal/winapi"
 )
@@ -28,11 +31,11 @@ func main() {
 	enrichMax := flag.Int("enrich-covers", 0, "Download up to N missing covers after scan/load (-1 for all)")
 	flag.Parse()
 
-	startMem := winapi.CaptureMemorySnapshot()
+	memMon := winapi.NewMemoryAdapter()
+	startMem := memMon.CaptureSnapshot()
 	startTime := time.Now()
 
 	targetDBPath := *dbPath
-	var cleanupTemp func()
 	if *diffPath != "" {
 		tmpDir, err := os.MkdirTemp("", "ogh-diag-diff-*")
 		if err != nil {
@@ -40,8 +43,7 @@ func main() {
 			os.Exit(1)
 		}
 		targetDBPath = filepath.Join(tmpDir, "library.db")
-		cleanupTemp = func() { _ = os.RemoveAll(tmpDir) }
-		defer cleanupTemp()
+		defer func() { _ = os.RemoveAll(tmpDir) }()
 		*runScan = true
 	}
 
@@ -52,13 +54,34 @@ func main() {
 	}
 	defer db.Close()
 
+	repo := storage.NewGameRepositoryAdapter(db)
 	settings := storage.NewSettingsService("", "")
-	svc := library.NewService(db, settings)
+	settings.AttachDatabase(db)
+	reg := providers.NewDefaultRegistry()
+	coverSvc := covers.NewMetadataServiceWithSources(
+		repo,
+		settings,
+		storage.CoversDir(),
+		reg.CoverSources()...,
+	)
+
+	libraryUC := application.NewLibraryUseCase(application.LibraryDeps{
+		Games:           repo,
+		Settings:        settings,
+		Covers:          coverSvc,
+		Scanners:        reg.InstalledScanners(),
+		CloudProviders:  reg.CloudProviders(),
+		Enrichers:       reg.Enrichers(),
+		LaunchResolvers: reg.LaunchResolvers(),
+		Memory:          memMon,
+		IdleClosers:     append(reg.IdleClosers(), coverSvc),
+		Logger:          logging.NewLoggerAdapter(nil),
+	})
 
 	var games []domain.UnifiedGame
 	if *runScan {
-		var stats library.RefreshStats
-		games, stats, err = svc.RefreshLibrary(context.Background())
+		var stats application.RefreshStats
+		games, stats, err = libraryUC.RefreshLibrary(context.Background())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "refresh failed: %v\n", err)
 			os.Exit(1)
@@ -68,7 +91,7 @@ func main() {
 			fmt.Printf("  warn: %s\n", f)
 		}
 	} else {
-		games, err = svc.LoadCachedGames()
+		games, err = libraryUC.LoadCachedGames()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "load cache failed: %v\n", err)
 			os.Exit(1)
@@ -81,13 +104,13 @@ func main() {
 		if limit < 0 {
 			limit = 0 // 0 means unlimited in EnrichCovers
 		}
-		downloaded := svc.EnrichCovers(context.Background(), games, limit, nil)
+		downloaded := libraryUC.EnrichCovers(context.Background(), games, limit, nil)
 		fmt.Printf("Covers downloaded: %d\n", downloaded)
 	}
 
 	db.ReleaseUnusedMemory()
 	debug.FreeOSMemory()
-	endMem := winapi.CaptureMemorySnapshot()
+	endMem := memMon.CaptureSnapshot()
 
 	type platStat struct {
 		total     int
@@ -142,7 +165,7 @@ func main() {
 	}
 }
 
-func printParityDiff(refPath string, goGames []domain.UnifiedGame) {
+func printParityDiff(refPath string, scanGames []domain.UnifiedGame) {
 	refDB, err := storage.OpenGameDatabase(refPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\ndiff: cannot open reference DB %q: %v\n", refPath, err)
@@ -160,23 +183,23 @@ func printParityDiff(refPath string, goGames []domain.UnifiedGame) {
 	for _, g := range refGames {
 		refByID[strings.ToLower(g.Id)] = g
 	}
-	goByID := make(map[string]domain.UnifiedGame, len(goGames))
-	for _, g := range goGames {
-		goByID[strings.ToLower(g.Id)] = g
+	scanByID := make(map[string]domain.UnifiedGame, len(scanGames))
+	for _, g := range scanGames {
+		scanByID[strings.ToLower(g.Id)] = g
 	}
 
 	matched := 0
-	var onlyRef, onlyGo []domain.UnifiedGame
+	var onlyRef, onlyScan []domain.UnifiedGame
 	for k, g := range refByID {
-		if _, ok := goByID[k]; ok {
+		if _, ok := scanByID[k]; ok {
 			matched++
 		} else {
 			onlyRef = append(onlyRef, g)
 		}
 	}
-	for k, g := range goByID {
+	for k, g := range scanByID {
 		if _, ok := refByID[k]; !ok {
-			onlyGo = append(onlyGo, g)
+			onlyScan = append(onlyScan, g)
 		}
 	}
 
@@ -185,14 +208,14 @@ func printParityDiff(refPath string, goGames []domain.UnifiedGame) {
 		pct = (float64(matched) / float64(len(refGames))) * 100.0
 	}
 	fmt.Printf("\n--- PARITY DIFF vs %s ---\n", refPath)
-	fmt.Printf("Reference (C#): %d games | Go scan: %d games | Exact ID matches: %d (%.1f%%)\n",
-		len(refGames), len(goGames), matched, pct)
-	fmt.Printf("Only in C#: %d | Only in Go: %d\n", len(onlyRef), len(onlyGo))
+	fmt.Printf("Reference: %d games | Scan: %d games | Exact ID matches: %d (%.1f%%)\n",
+		len(refGames), len(scanGames), matched, pct)
+	fmt.Printf("Only in Reference: %d | Only in Scan: %d\n", len(onlyRef), len(onlyScan))
 	for i := 0; i < len(onlyRef) && i < 10; i++ {
-		fmt.Printf("  [-C#] %-10s %-40s (%s)\n", onlyRef[i].Platform.Label(), onlyRef[i].Title, onlyRef[i].Id)
+		fmt.Printf("  [-Ref]  %-10s %-40s (%s)\n", onlyRef[i].Platform.Label(), onlyRef[i].Title, onlyRef[i].Id)
 	}
-	for i := 0; i < len(onlyGo) && i < 10; i++ {
-		fmt.Printf("  [+Go] %-10s %-40s (%s)\n", onlyGo[i].Platform.Label(), onlyGo[i].Title, onlyGo[i].Id)
+	for i := 0; i < len(onlyScan) && i < 10; i++ {
+		fmt.Printf("  [+Scan] %-10s %-40s (%s)\n", onlyScan[i].Platform.Label(), onlyScan[i].Title, onlyScan[i].Id)
 	}
 }
 

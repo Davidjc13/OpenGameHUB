@@ -12,18 +12,18 @@ import (
 )
 
 const (
-	vkVolumeMute      = 0xAD
-	vkVolumeDown      = 0xAE
-	vkVolumeUp        = 0xAF
-	vkMediaNextTrack  = 0xB0
-	vkMediaPrevTrack  = 0xB1
-	vkMediaPlayPause  = 0xB3
-	keyEventKeyUp     = 0x0002
+	vkVolumeMute     = 0xAD
+	vkVolumeDown     = 0xAE
+	vkVolumeUp       = 0xAF
+	vkMediaNextTrack = 0xB0
+	vkMediaPrevTrack = 0xB1
+	vkMediaPlayPause = 0xB3
+	keyEventKeyUp    = 0x0002
 
-	wmAppCommand      = 0x0319
-	appCmdNext        = 11
-	appCmdPrevious    = 12
-	appCmdPlayPause   = 14
+	wmAppCommand    = 0x0319
+	appCmdNext      = 11
+	appCmdPrevious  = 12
+	appCmdPlayPause = 14
 
 	processQueryLimitedInfo = 0x1000
 	clsCtxAll               = 23
@@ -34,13 +34,13 @@ const (
 )
 
 var (
-	modUser32Media       = syscall.NewLazyDLL("user32.dll")
-	procKeybdEvent       = modUser32Media.NewProc("keybd_event")
-	procEnumWindows      = modUser32Media.NewProc("EnumWindows")
-	procIsWindowVisible  = modUser32Media.NewProc("IsWindowVisible")
-	procGetWindowTextW   = modUser32Media.NewProc("GetWindowTextW")
-	procGetWindowPIDM    = modUser32Media.NewProc("GetWindowThreadProcessId")
-	procSendMessageW     = modUser32Media.NewProc("SendMessageW")
+	modUser32Media      = syscall.NewLazyDLL("user32.dll")
+	procKeybdEvent      = modUser32Media.NewProc("keybd_event")
+	procEnumWindows     = modUser32Media.NewProc("EnumWindows")
+	procIsWindowVisible = modUser32Media.NewProc("IsWindowVisible")
+	procGetWindowTextW  = modUser32Media.NewProc("GetWindowTextW")
+	procGetWindowPIDM   = modUser32Media.NewProc("GetWindowThreadProcessId")
+	procSendMessageW    = modUser32Media.NewProc("SendMessageW")
 
 	modKernel32Media          = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcessM          = modKernel32Media.NewProc("OpenProcess")

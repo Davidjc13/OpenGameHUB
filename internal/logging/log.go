@@ -25,9 +25,9 @@ var (
 	defaultMu sync.Mutex
 	defaultL  *Logger
 
-	secretKVRe     = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|code|code_verifier|api_key|apikey|key|client_secret|password|token)=([^&\s"']+)`)
-	bearerRe       = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+`)
-	xblHeaderRe    = regexp.MustCompile(`(?i)\bXBL3\.0\s+x=[^;\s]+;[^\s"']+`)
+	secretKVRe  = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|code|code_verifier|api_key|apikey|key|client_secret|password|token)=([^&\s"']+)`)
+	bearerRe    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+`)
+	xblHeaderRe = regexp.MustCompile(`(?i)\bXBL3\.0\s+x=[^;\s]+;[^\s"']+`)
 )
 
 // Sanitize redacts common OAuth tokens, authorization codes, and API keys from log lines.
