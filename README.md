@@ -88,6 +88,10 @@ The installer:
 
 GitHub tag builds (`alpha-*`, `beta-*`, `x.y.z`) automatically build, optionally Authenticode-sign, checksum, and attach both files to the GitHub Release.
 
+## Updating from the C# version
+
+Installs of the legacy C#/.NET build (`beta-0.1.6`, or `beta-0.1.3` and earlier) update themselves to the Go build from the in-app updater, keeping all data. `beta-0.1.4` and `beta-0.1.5` have a broken updater: install the Go release manually once. See [docs/migration-from-csharp.md](docs/migration-from-csharp.md).
+
 ## Configuration
 
 Open **Settings** in the app (`Ctrl+,`) to configure:
