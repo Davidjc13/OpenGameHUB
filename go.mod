@@ -2,10 +2,13 @@ module github.com/Davidjc13/OpenGameHUB
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	gioui.org v0.10.3
 	golang.org/x/image v0.49.0
 	golang.org/x/sys v0.51.0
+	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
 )
 
@@ -21,7 +24,6 @@ require (
 	golang.org/x/exp/shiny v0.0.0-20250408133849-7e4ce0ab07d0 // indirect
 	golang.org/x/net v0.48.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
-	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
