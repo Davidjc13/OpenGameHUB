@@ -25,6 +25,8 @@ type UpdaterAdapter struct {
 	relaunchEx string
 	fetchFn    func(ctx context.Context, client *http.Client) (*ReleaseInfo, error)
 	launchFn   func(installerPath, relaunchExePath string) error
+	verifyFn   func(path string) (signer string, err error)
+	policy     SignaturePolicy
 }
 
 // UpdaterOptions configures custom dependencies for UpdaterAdapter.
@@ -34,6 +36,11 @@ type UpdaterOptions struct {
 	RelaunchExe string
 	FetchFn     func(ctx context.Context, client *http.Client) (*ReleaseInfo, error)
 	LaunchFn    func(installerPath, relaunchExePath string) error
+	// VerifySignatureFn checks the installer's Authenticode signature
+	// (defaults to VerifyInstallerSignature).
+	VerifySignatureFn func(path string) (signer string, err error)
+	// SignaturePolicy overrides the build-time DefaultSignaturePolicy when non-nil.
+	SignaturePolicy *SignaturePolicy
 }
 
 // NewUpdaterAdapter returns an UpdaterAdapter using the provided HTTP client (or default if nil).
@@ -55,12 +62,22 @@ func NewUpdaterAdapterWithOptions(opts UpdaterOptions) *UpdaterAdapter {
 	if launchFn == nil {
 		launchFn = LaunchSilentUpdateAndRelaunch
 	}
+	verifyFn := opts.VerifySignatureFn
+	if verifyFn == nil {
+		verifyFn = VerifyInstallerSignature
+	}
+	policy := DefaultSignaturePolicy()
+	if opts.SignaturePolicy != nil {
+		policy = *opts.SignaturePolicy
+	}
 	return &UpdaterAdapter{
 		client:     opts.Client,
 		destDir:    opts.DestDir,
 		relaunchEx: opts.RelaunchExe,
 		fetchFn:    fetchFn,
 		launchFn:   launchFn,
+		verifyFn:   verifyFn,
+		policy:     policy,
 	}
 }
 
@@ -97,7 +114,13 @@ func (u *UpdaterAdapter) DownloadAndInstall(ctx context.Context, rel *applicatio
 	var client *http.Client
 	var relaunchExe string
 	launchFn := LaunchSilentUpdateAndRelaunch
+	verifyFn := VerifyInstallerSignature
+	policy := DefaultSignaturePolicy()
 	if u != nil {
+		if u.verifyFn != nil {
+			verifyFn = u.verifyFn
+		}
+		policy = u.policy
 		client = u.client
 		if strings.TrimSpace(u.destDir) != "" {
 			destDir = u.destDir
@@ -113,6 +136,14 @@ func (u *UpdaterAdapter) DownloadAndInstall(ctx context.Context, rel *applicatio
 		if errors.Is(err, ErrNoChecksum) {
 			return fmt.Errorf("%w: %s", application.ErrNoChecksum, rel.TagName)
 		}
+		return err
+	}
+
+	// Authenticode check: an invalid signature is always rejected; an unsigned
+	// installer only when the policy requires signed updates.
+	signer, verifyErr := verifyFn(installerPath)
+	if err := policy.Check(signer, verifyErr); err != nil {
+		_ = os.Remove(installerPath)
 		return err
 	}
 

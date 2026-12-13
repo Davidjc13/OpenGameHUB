@@ -52,14 +52,18 @@ GET https://api.github.com/repos/Davidjc13/OpenGameHUB/releases?per_page=30
 
 Before executing any downloaded binary, `UpdaterAdapter.DownloadAndInstall` enforces:
 
-1. **Mandatory checksum sidecar** — returns `application.ErrNoChecksum` (`updates.ErrNoChecksum`) if the release lacks a `.sha256` asset.
-2. **HTTPS host allowlist** (`isAllowedUpdateHost`) — permits downloads only over `https://` from:
+1. **Mandatory checksum sidecar** — returns `application.ErrNoChecksum` (`updates.ErrNoChecksum`) if the release lacks a `.sha256` asset. Only the asset named `<installer>.sha256` is accepted.
+2. **HTTPS host allowlist** (`isAllowedUpdateHost`) — permits downloads only over `https://` from the hosts below. Redirects are only followed to these hosts, and the host that finally served the installer is checked again:
    - `github.com`
    - `objects.githubusercontent.com`
    - `release-assets.githubusercontent.com`
    - `github-releases.githubusercontent.com`
-3. **Download-to-temp & SHA-256 verification** — downloads the `.sha256` file (capped at 4 KiB), streams the installer to `%TEMP%\OpenGameHUB-updates\<assetName>.tmp`, verifies the full SHA-256 digest via `VerifyFileSHA256`, and deletes `.tmp` immediately on any I/O error or mismatch.
-4. **Safe fallback** — if download or verification fails (or checksum is missing), `UpdateUseCase.InstallUpdate` logs the error and opens the GitHub release HTML page in the user's browser instead.
+3. **Download-to-temp & SHA-256 verification** — downloads the `.sha256` file (capped at 4 KiB), streams the installer to `%TEMP%\OpenGameHUB-updates\<assetName>.tmp` (capped at the release asset size, hard limit `MaxInstallerBytes` = 512 MiB), verifies the full SHA-256 digest via `VerifyFileSHA256`, and deletes `.tmp` immediately on any I/O error or mismatch.
+4. **Authenticode signature** (`VerifyInstallerSignature`, `WinVerifyTrust` with whole-chain revocation) — an installer with an invalid, untrusted or revoked signature is always rejected and deleted. `SignaturePolicy` decides the rest and is set at build time with `-ldflags`:
+   - `-X github.com/Davidjc13/OpenGameHUB/internal/updates.requireSignedInstaller=true` rejects unsigned installers.
+   - `-X 'github.com/Davidjc13/OpenGameHUB/internal/updates.expectedPublisher=<certificate display name>'` requires that publisher.
+   - Default: unsigned installers are still accepted, because current releases are not code-signed. Turn on `requireSignedInstaller` once every release is signed.
+5. **Safe fallback** — if download or verification fails (or checksum is missing), `UpdateUseCase.InstallUpdate` logs the error and opens the GitHub release HTML page in the user's browser instead.
 
 ## UI flows
 
